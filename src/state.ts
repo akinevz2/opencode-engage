@@ -15,7 +15,8 @@ export interface EngageState {
   steering: { ts: string; directive: string }[]
   feedback: { ts: string; feature: string; note: string }[]
   spec: { invariants: string[] }
-  project: { name: string; tag: string; startedAt: string } | null
+  sessionAgentWinid?: string
+  project: { name: string; tag: string; startedAt: string; winid?: string } | null
   sessionId?: string
 }
 

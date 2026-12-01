@@ -240,9 +240,9 @@ export default Plugin.define({
         options: { namespace: "engage", codemode: true },
         execute: async ({ name }) => {
           const state = await getState()
-          const result = await beginProject(name ? String(name) : undefined)
+          const result = await beginProject(name ? String(name) : undefined, state.sessionAgentWinid ?? null)
           if (name) {
-            state.project = { name: String(name), tag: result.tag, startedAt: new Date().toISOString() }
+            state.project = { name: String(name), tag: result.tag, startedAt: new Date().toISOString(), winid: result.opencode ?? undefined }
             state.brief = state.brief ?? { goal: String(name), systems: [], constraints: [] }
           }
           log(state, `project tag "${result.tag}": ${result.detail}`)
@@ -441,6 +441,7 @@ export default Plugin.define({
               {
                 configured: !!config,
                 configError,
+                project: state.project,
                 brief: state.brief,
                 steering: state.steering.slice(-5),
                 feedback: state.feedback.slice(-5),
@@ -487,12 +488,13 @@ export default Plugin.define({
           const existing = await getState()
           let note: string
           if (!existing.project) {
-            const result = await beginProject(phrase || undefined)
+            const result = await beginProject(phrase || undefined, existing.sessionAgentWinid ?? null)
+            existing.sessionAgentWinid = result.opencode ?? existing.sessionAgentWinid
             await adoptPrompt(existing, save, phrase)
             await save(existing)
             note = `A fresh project tag "${result.tag}" is live with the observer tiled beside you (merged ${result.merged} previous tag(s)).`
           } else {
-            note = `Project "${existing.project.name}" continues on tag "${existing.project.tag}" — no re-begin.`
+            note = `Project "${existing.project.name}" continues on tag "${existing.project.tag}" — no re-begin. Other opencode sessions are independent: NEVER move or restash their windows; this engage workspace belongs to this session only.`
           }
           await c.session.prompt({
             sessionID,

@@ -73,7 +73,7 @@ export function listTags(): string[] {
 /** Finds the opencode chat client's winid: prefers the session's captured
  * chat window (notification machinery), falls back to the first "OC |" title.
  * Scans every tag — the chat may live on a hidden one. */
-export function findOpencodeClient(): string | null {
+export function findOpencodeClient(preferred?: string | null): string | null {
   const winids = new Set<string>()
   for (const name of listTags()) {
     const dump = hc(["dump", name]) ?? ""
@@ -81,11 +81,11 @@ export function findOpencodeClient(): string | null {
   }
   const viewedDump = hc(["dump"]) ?? ""
   for (const match of viewedDump.match(/0x[0-9a-f]+/g) ?? []) winids.add(match)
-  let preferred: string | null = null
+  let capture: string | null = null
   try {
     preferred = readFileSync("/tmp/opencode/notifications/chat-winid", "utf8").trim() || null
   } catch {
-    preferred = null
+    capture = null
   }
   const ocClients: string[] = []
   for (const winid of winids) {
@@ -93,6 +93,7 @@ export function findOpencodeClient(): string | null {
     if (title && /^OC /.test(title)) ocClients.push(winid)
   }
   if (preferred && ocClients.includes(preferred)) return preferred
+  if (capture && ocClients.includes(capture)) return capture
   return ocClients[0] ?? null
 }
 
@@ -132,14 +133,19 @@ export function collapseTags(): number {
  * opencode client there, and re-runs the monitor routine so the observer is
  * tiled side by side. Finally focuses opencode for continued input.
  */
-export async function beginProject(name?: string): Promise<{
+export async function beginProject(
+  name?: string,
+  sessionWinid?: string | null,
+): Promise<{
   tag: string
   opencode: string | null
   merged: number
   detail: string
 }> {
   const guard = checkSessionFocus()
-  const opencode = findOpencodeClient()
+  // the session's OWN agent window: the recorded project winid wins over the
+  // capture heuristic — a newly launched opencode project is NOT this session
+  const opencode = findOpencodeClient(sessionWinid ?? null)
   const merged = collapseTags()
   const base = hc(["attr", "tags.focus.name"]) ?? listTags()[0]
   const tag = sanitizeTag(name || "engage")
@@ -239,7 +245,7 @@ export async function adoptPrompt(
       emitEvent("operator", "note", "system", `project tag renamed: ${current} -> ${verified}`)
     }
   }
-  state.project = { name: summaryText.slice(0, 80), tag: verified, startedAt: new Date().toISOString() }
+  state.project = { name: summaryText.slice(0, 80), tag: verified, startedAt: new Date().toISOString(), winid: state.sessionAgentWinid }
   state.brief = { goal: summaryText.slice(0, 300), systems: [], constraints: [] }
   log(state, `project started: ${state.project.name} (tag ${tag})`)
   emitEvent("operator", "note", "system", `project adopted: ${state.project.name}`)
