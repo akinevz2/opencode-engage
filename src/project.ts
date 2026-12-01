@@ -137,28 +137,49 @@ export async function beginProject(name?: string): Promise<{
   const merged = collapseTags()
   const base = hc(["attr", "tags.focus.name"]) ?? listTags()[0]
   const tag = sanitizeTag(name || "engage")
-  hc(["add", tag])
+  if (hc(["add", tag]) === null) {
+    // a tag with this name survived the collapse (it was the viewed tag) —
+    // set it aside so the fresh allocation succeeds
+    const stamp = new Date().toISOString().replace(/[^0-9]/g, "").slice(-6)
+    hc(["rename_tag", tag, `${tag}-old-${stamp}`])
+    if (hc(["add", tag]) === null) {
+      return {
+        tag,
+        opencode,
+        merged,
+        detail: `${guard}; could not allocate a fresh tag "${tag}"`,
+      }
+    }
+  }
   hc(["use", tag])
-  if (opencode) {
-    // clients.<winid>.tag is read-only in this build; bring re-tags the client
-    // to the currently viewed tag and focuses it.
+  // RESTORE the tag to a clean layout: load collapses every split in the
+  // tiling tree back to a single leaf frame (unmentioned clients fall back
+  // into it), so the correct layout is always recreated from scratch
+  resetTagLayout(tag)
+  const monitor = await ensureMonitor(name)
+  const layoutClients = [opencode, monitor.winid].filter(Boolean) as string[]
+  if (layoutClients.length >= 1) {
+    // one atomic load places both clients on the tag, side by side in a
+    // single horizontal frame — no bring/floating dance needed
+    hc(["load", tag, `(clients horizontal:0 ${layoutClients.join(" ")})`])
+  } else if (opencode) {
+    // clients.<winid>.tag is read-only in this build; bring re-tags the
+    // client to the currently viewed tag and focuses it.
     hc(["bring", opencode])
   }
-  const monitor = await ensureMonitor(name)
   // the opencode agent window takes 1/3 of the width; the observer the rest.
-  // hlwm's split moves the FOCUSED client into the new frame — the observer
-  // is focused after its tile, so the split places the OBSERVER right at 2/3
-  // and leaves opencode left at 1/3.
-  if (opencode) {
+  // hlwm's split moves the FOCUSED client into the new frame — focus the
+  // observer, split, and the OBSERVER goes right at 2/3, opencode left 1/3.
+  if (opencode && monitor.winid) {
+    hc(["jumpto", monitor.winid])
     hc(["split", "horizontal", "0.3333"])
     const fraction = hc(["attr", "tags.focus.tiling.root.fraction"])
     if (fraction !== "0.3333") hc(["attr", "tags.focus.tiling.root.fraction", "0.3333"])
-    // the split creates an EMPTY neighbour frame: move the observer into it
-    // (focus then shift right), leaving opencode left at 1/3, focused
-    if (monitor.winid) {
-      hc(["jumpto", monitor.winid])
-      hc(["shift", "right"])
-    }
+    // the split creates an EMPTY neighbour frame: focus then shift moves the
+    // observer into it, leaving opencode left at 1/3
+    hc(["shift", "right"])
+    hc(["jumpto", opencode])
+  } else if (opencode) {
     hc(["jumpto", opencode])
   }
 
@@ -173,6 +194,13 @@ export async function beginProject(name?: string): Promise<{
   const detail = `${guard}; fresh tag "${tag}" (merged ${merged} tag(s)); observer: ${monitor.detail}; opencode ${opencode ?? "?"} focused`
   emitEvent("operator", "note", "system", detail)
   return { tag, opencode, merged, detail }
+}
+
+/** RESTORES a tag to a clean single-frame layout: `load` replaces the whole
+ * tiling tree, removing every split; clients already on the tag fall back
+ * into the one leaf frame. */
+export function resetTagLayout(tag: string): void {
+  hc(["load", tag, "(clients grid:0)"])
 }
 
 /**
