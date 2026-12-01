@@ -30,6 +30,10 @@ export interface TandemState {
   summary: string
   log: string[]
   operatorNotes: string[]
+  brief: { goal: string; systems: string[]; constraints: string[] } | null
+  steering: { ts: string; directive: string }[]
+  feedback: { ts: string; feature: string; note: string }[]
+  spec: { invariants: string[] }
   sessionId?: string
 }
 
@@ -43,7 +47,10 @@ export const PROPOSAL_PREFIX = "proposals/"
 export const LOCK_KEY = "lock"
 
 export function emptyState(): TandemState {
-  return { rotation: [], active: "", stats: {}, proposals: [], thread: [], summary: "", log: [], operatorNotes: [] }
+  return {
+    rotation: [], active: "", stats: {}, proposals: [], thread: [], summary: "", log: [],
+    operatorNotes: [], brief: null, steering: [], feedback: [], spec: { invariants: [] },
+  }
 }
 
 export async function loadState(storage: JsonStorage): Promise<TandemState> {
@@ -96,5 +103,9 @@ export function normalize(state: TandemState, rotation: string[], threadLimit: n
   if (!state.stats || typeof state.stats !== "object") state.stats = {}
   if (!Array.isArray(state.log)) state.log = []
   if (!Array.isArray(state.operatorNotes)) state.operatorNotes = []
+  if (state.brief === undefined) state.brief = null
+  if (!Array.isArray(state.steering)) state.steering = []
+  if (!Array.isArray(state.feedback)) state.feedback = []
+  if (!state.spec || !Array.isArray(state.spec.invariants)) state.spec = { invariants: [] }
   return state
 }

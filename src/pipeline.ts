@@ -1,6 +1,7 @@
 import type { TandemConfig, Endpoint } from "./config"
 import { chatJson, countTokens, modelWindow, warmup } from "./unsloth"
 import { IMPLEMENTER_SYSTEM, OPERATOR_NOTE_SYSTEM, PLANNER_SYSTEM, REVIEWER_SYSTEM, SUMMARIZER_SYSTEM, type ImplementerOutput, type ReviewOutput } from "./prompts"
+import { buildPlannerContext, buildReviewerInvariants } from "./spec"
 import { budgetFor, estimateTokens, isBigTurn, needsCompaction, type Plan } from "./governor"
 import { emptyStat, nextModel, record, shouldRotate } from "./rotation"
 import { log, saveProposal, type Proposal, type ProposalMeta, type TandemState } from "./state"
@@ -155,7 +156,10 @@ export async function runStep(
         config.planner,
         [
           { role: "system", content: PLANNER_SYSTEM },
-          { role: "user", content: `Propose the next hardening task. Recent proposals: ${JSON.stringify(recent)}` },
+          {
+            role: "user",
+            content: `${buildPlannerContext(state)}\n\nPropose the next task. Recent proposals: ${JSON.stringify(recent)}`,
+          },
         ],
         8192,
       )
@@ -192,7 +196,7 @@ export async function runStep(
             { role: "system", content: PLANNER_SYSTEM },
             {
               role: "user",
-              content: `Re-plan after investigation. Inquiry results: ${summarizeInquiries(plannerInquiries)}. Observations: ${JSON.stringify(bundles.map((b) => b.observations.slice(0, 6)))}. Recent proposals: ${JSON.stringify(recent)}`,
+              content: `${buildPlannerContext(state)}\n\nRe-plan after investigation. Inquiry results: ${summarizeInquiries(plannerInquiries)}. Observations: ${JSON.stringify(bundles.map((b) => b.observations.slice(0, 6)))}. Recent proposals: ${JSON.stringify(recent)}`,
             },
           ],
           8192,
@@ -263,6 +267,7 @@ export async function runStep(
                 plan,
                 implementation,
                 observations: compactObservations(bundles, 8, 500),
+                invariants: buildReviewerInvariants(state),
               }),
             },
           ],
