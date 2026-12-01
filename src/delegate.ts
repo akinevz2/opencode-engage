@@ -1,5 +1,5 @@
 import type { EngageConfig } from "./config"
-import { chat, chatJson, chatStream, setUsageSink, type UsageRecord } from "./unsloth"
+import { chat, chatJson, chatStream, extractJson, setUsageSink, type UsageRecord } from "./unsloth"
 import { IMPLEMENTER_SYSTEM, SUMMARIZER_SYSTEM, type ImplementerOutput } from "./prompts"
 import { buildTaskMessages, type ContextStrategy } from "./context"
 import { gatherSources } from "./workspace"
@@ -68,12 +68,19 @@ export async function runDelegate(
 
     let parsed: ImplementerOutput
     try {
-      parsed = JSON.parse(raw) as ImplementerOutput
+      parsed = extractJson<ImplementerOutput>(raw)
     } catch {
-      parsed = await chatJson<ImplementerOutput>(config.minifridge, state.active, [
-        { role: "system", content: "Repair the following into the exact JSON contract. Reply with ONLY the JSON object." },
-        { role: "user", content: raw.slice(-8000) },
-      ], 4096)
+      try {
+        parsed = await chatJson<ImplementerOutput>(config.minifridge, state.active, [
+          { role: "system", content: "Repair the following into the exact JSON contract. Reply with ONLY the JSON object." },
+          { role: "user", content: raw.slice(-8000) },
+        ], 4096)
+      } catch (repairError) {
+        const reason = `implementer error: ${(repairError as Error).message} (raw output retained)`
+        log(state, `delegate ${input.workdir}: ${reason}`)
+        emitEvent("ws-minifridge", "error", "system", reason)
+        return { kind: "none", reason }
+      }
     }
 
     const operations = Array.isArray(parsed.operations) ? parsed.operations : []

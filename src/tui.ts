@@ -106,15 +106,67 @@ function pushEvent(ev: EngageEvent): void {
 }
 
 // ---- rendering ----
-function drawPane(x: number, y: number, w: number, h: number, title: string, events: EngageEvent[]): void {
+let lastFrame = ""
+let lastGeometry = ""
+
+function render(): void {
+  const cols = process.stdout.columns ?? 80
+  const rows = process.stdout.rows ?? 24
+  const sideBySide = cols >= rows * 1.2
+  const geometry = `${cols}x${rows}`
+  const parts: string[] = []
+
+  // a full clear only when the geometry changed (flicker-free otherwise:
+  // every frame paints at fixed positions over the previous one)
+  if (geometry !== lastGeometry) {
+    parts.push(CLEAR)
+    lastGeometry = geometry
+  }
+  parts.push("\x1b[H")
+
+  const operatorStrip = 3
+  const gridH = rows - operatorStrip - 1
+  if (sideBySide) {
+    const halfW = Math.floor(cols / 2)
+    drawPane(halfW, gridH, "ws-rarebox — planner/reviewer", panes["ws-rarebox"], 1, 1, parts)
+    drawPane(cols - halfW + 1, gridH, "ws-minifridge — implementer", panes["ws-minifridge"], halfW + 1, 1, parts)
+  } else {
+    const halfH = Math.floor(gridH / 2)
+    drawPane(cols, halfH, "ws-rarebox — planner/reviewer", panes["ws-rarebox"], 1, 1, parts)
+    drawPane(cols, gridH - halfH + 1, "ws-minifridge — implementer", panes["ws-minifridge"], 1, halfH, parts)
+  }
+
+  // operator strip + input
+  const opY = gridH + 1
+  const lastOp = operatorLines.slice(-1)[0]
+  const opText = lastOp ? `[${lastOp.kind}] ${truncate(lastOp.text, cols - 12)}` : "(no operator activity — steer below)"
+  parts.push(`\x1b[${opY};1H${DIM}operator: ${truncate(opText, cols - 1)}\x1b[K${RESET}`)
+  parts.push(`\x1b[${rows};1H${MAGENTA}steer>${RESET} ${truncate(input, cols - 8)}\x1b[K`)
+
+  const frame = parts.join("")
+  if (frame !== lastFrame) {
+    lastFrame = frame
+    process.stdout.write(frame)
+  }
+}
+
+function drawPane(
+  w: number,
+  h: number,
+  title: string,
+  events: EngageEvent[],
+  x: number,
+  y: number,
+  out: string[],
+): void {
   // border
   const top = "┌" + "─".repeat(w - 2) + "┐"
   const bottom = "└" + "─".repeat(w - 2) + "┘"
-  process.stdout.write(`\x1b[${y};${x}H${top}`)
-  process.stdout.write(`\x1b[${y + h - 1};${x}H${bottom}`)
+  out.push(`\x1b[${y};${x}H${top}\x1b[K`)
+  out.push(`\x1b[${y + h - 1};${x}H${bottom}\x1b[K`)
   const titleLine = `┤ ${truncate(title, w - 6)} ├`
   const at = x + Math.max(1, Math.floor((w - titleLine.length) / 2))
-  process.stdout.write(`\x1b[${y};${at}H${titleLine}`)
+  out.push(`\x1b[${y};${at}H${titleLine}`)
   // content rows
   const innerW = w - 4
   const rows = h - 2
@@ -129,42 +181,8 @@ function drawPane(x: number, y: number, w: number, h: number, title: string, eve
   }
   const visible = rendered.slice(-rows)
   for (let i = 0; i < rows; i++) {
-    const line = visible[i] ?? ""
-    process.stdout.write(`\x1b[${y + 1 + i};${x + 1}H ${line}` + "\x1b[K")
+    out.push(`\x1b[${y + 1 + i};${x + 1}H ${visible[i] ?? ""}\x1b[K`)
   }
-}
-
-function render(): void {
-  const cols = process.stdout.columns ?? 80
-  const rows = process.stdout.rows ?? 24
-  const sideBySide = cols >= rows * 1.2
-  let out = "\x1b[H" + CLEAR
-
-  const operatorStrip = 3
-  const gridH = rows - operatorStrip - 1
-  if (sideBySide) {
-    const halfW = Math.floor(cols / 2)
-    out += drawReturn(halfW, gridH, "ws-rarebox — planner/reviewer", panes["ws-rarebox"], 1, 1)
-    out += drawReturn(cols - halfW + 1, gridH, "ws-minifridge — implementer", panes["ws-minifridge"], halfW + 1, 1)
-  } else {
-    const halfH = Math.floor(gridH / 2)
-    out += drawReturn(cols, halfH, "ws-rarebox — planner/reviewer", panes["ws-rarebox"], 1, 1)
-    out += drawReturn(cols, gridH - halfH + 1, "ws-minifridge — implementer", panes["ws-minifridge"], 1, halfH)
-  }
-
-  // operator strip + input
-  const opY = gridH + 1
-  const lastOp = operatorLines.slice(-1)[0]
-  const opText = lastOp ? `[${lastOp.kind}] ${truncate(lastOp.text, cols - 12)}` : "(no operator activity — steer below)"
-  out += `\x1b[${opY};1H${DIM}operator: ${opText}\x1b[K${RESET}`
-  out += `\x1b[${rows};1H${MAGENTA}steer>${RESET} ${input}\x1b[K\x1b[${rows};${8 + input.length}H\x1b[?25h`
-
-  process.stdout.write(out)
-}
-
-function drawReturn(w: number, h: number, title: string, events: EngageEvent[], x: number, y: number): string {
-  drawPane(x, y, w, h, title, events)
-  return ""
 }
 
 function submitSteer(): void {
