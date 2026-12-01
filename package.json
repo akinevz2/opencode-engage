@@ -4,7 +4,11 @@
   "description": "Unsloth tandem hardening pipeline: GLM-4.7-Flash plans, a rotating minifridge model implements, GLM reviews — as an OpenCode plugin",
   "type": "module",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./cli": "./src/cli.ts"
+  },
+  "bin": {
+    "unsloth-tandem": "./src/cli.ts"
   },
   "files": [
     "src",
