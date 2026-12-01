@@ -34,7 +34,9 @@ export function notifyProposal(title: string, body: string): void {
   try {
     const monitor = readMonitor()
     if (monitor && existsSync(CHAT_WIN)) {
-      const script = `dunstify -p engage -A "default,Jump to the project workspace" ${shellQuote(`engage: ${title}`)} ${shellQuote(body)}; herbstclient jumpto ${shellQuote(monitor.winid)} 2>/dev/null`
+      // fire-and-forget: the default timeout applies (these are not
+      // plugin-removed; only the paused companion notification is)
+      const script = `dunstify -p -a engage -A "default,Jump to the project workspace" ${shellQuote(`engage: ${title}`)} ${shellQuote(body)}; herbstclient jumpto ${shellQuote(monitor.winid)} 2>/dev/null`
       spawn("bash", ["-c", script], { detached: true, stdio: "ignore" }).unref()
       return
     }

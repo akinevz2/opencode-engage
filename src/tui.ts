@@ -328,7 +328,8 @@ function showPausedNotification(): void {
   const child = spawn(
     "dunstify",
     [
-      "-p", "engage",
+      "-p",
+      "-a", "engage",
       "-t", "0",
       "-A", "default,Jump to the project workspace",
       "engage: project paused",
