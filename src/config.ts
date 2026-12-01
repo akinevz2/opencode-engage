@@ -49,10 +49,18 @@ export function saveStoredConfig(store: EngageConfigStore, dbPath?: string): voi
   db.close()
 }
 
-/** "env:NAME" references resolve against the process environment. */
+/** "env:NAME" resolves against the process environment; "file:PATH" reads
+ * the first line of a token file. Raw values pass through. */
 export function resolveToken(token?: string): string {
   if (!token) return ""
   if (token.startsWith("env:")) return process.env[token.slice(4)] ?? ""
+  if (token.startsWith("file:")) {
+    try {
+      return readFileSync(token.slice(5).replace(/^~/, homedir()), "utf8").trim()
+    } catch {
+      return ""
+    }
+  }
   return token
 }
 
