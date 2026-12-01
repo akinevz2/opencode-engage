@@ -18,6 +18,7 @@ import { loadState, log, normalize, saveState } from "./state"
 import { runDelegate, compactMemory } from "./delegate"
 import { applyOperations } from "./patcher"
 import { ensureMonitor } from "./monitor"
+import { beginProject, adoptPrompt } from "./project"
 import { getTask, markTask, saveTask } from "./tasks"
 
 function openStore(file: string): { db: ReconDb; storage: ReturnType<typeof jsonStorage> } {
@@ -127,6 +128,23 @@ async function main(): Promise<number> {
     }
     case "monitor": {
       const result = await ensureMonitor()
+      console.log(result.detail)
+      return 0
+    }
+    case "begin": {
+      const name = args.join(" ").trim() || undefined
+      const result = await beginProject(name)
+      if (name) {
+        state.project = { name, tag: result.tag, startedAt: new Date().toISOString() }
+        state.brief = state.brief ?? { goal: name, systems: [], constraints: [] }
+      }
+      log(state, `project tag "${result.tag}" via cli: ${result.detail}`)
+      await saveState(storage, state)
+      console.log(result.detail)
+      return 0
+    }
+    case "adopt": {
+      const result = await adoptPrompt(state, async (s) => saveState(storage, s), args.join(" "))
       console.log(result.detail)
       return 0
     }

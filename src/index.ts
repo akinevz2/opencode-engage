@@ -4,6 +4,7 @@ import { runDelegate, compactMemory } from "./delegate"
 import { applyOperations } from "./patcher"
 import { resolveSafe } from "./patcher"
 import { ensureMonitor } from "./monitor"
+import { beginProject, adoptPrompt } from "./project"
 import { notifyProposal } from "./notify"
 import {
   openReconDb,
@@ -161,6 +162,34 @@ export default Plugin.define({
         options: { namespace: "engage", codemode: true },
         execute: async () => {
           const result = await ensureMonitor()
+          return ok(result.detail)
+        },
+      })
+      editor.add({
+        name: "begin_project",
+        description: "Collapse all tags into the current view, allocate a fresh tag (named after the project when given), move the opencode client there, spawn/focus the observer tiled side by side, and focus opencode for continued input",
+        input: schema({ name: { type: "string" } }),
+        options: { namespace: "engage", codemode: true },
+        execute: async ({ name }) => {
+          const state = await getState()
+          const result = await beginProject(name ? String(name) : undefined)
+          if (name) {
+            state.project = { name: String(name), tag: result.tag, startedAt: new Date().toISOString() }
+            state.brief = state.brief ?? { goal: String(name), systems: [], constraints: [] }
+          }
+          log(state, `project tag "${result.tag}": ${result.detail}`)
+          await save(state)
+          return ok(result.detail)
+        },
+      })
+      editor.add({
+        name: "adopt_prompt",
+        description: "Post-first-input hook: when no project has been started, adopt the prompt summary as the project — set the brief and rename the fresh tag to match the project name. No-op when a project is already running",
+        input: schema({ summary: { type: "string" } }, ["summary"]),
+        options: { namespace: "engage", codemode: true },
+        execute: async ({ summary }) => {
+          const state = await getState()
+          const result = await adoptPrompt(state, save, String(summary ?? ""))
           return ok(result.detail)
         },
       })
@@ -383,9 +412,16 @@ export default Plugin.define({
         name: "engage",
         description: "Invoke the local delegation engine — e.g. /engage maximum resources",
         execute: async ({ sessionID, prompt, delivery }) => {
+          const phrase = String(prompt.text ?? "").trim()
+          // Invoking engage implicitly begins a new project; when the phrase
+          // can be summarised for a project name, the fresh tag carries it.
+          const result = await beginProject(phrase || undefined)
+          const state = await getState()
+          await adoptPrompt(state, save, phrase)
+          await save(state)
           await c.session.prompt({
             sessionID,
-            text: `Engage phrase received: "${prompt.text}". Interpret it for the engage delegation engine: "maximum resources" means use the full local model rotation aggressively (both hosts), keep context budget-balanced, and minimise any remote-model dependency. Parse the request portion and act on it with the engage tools, proposing a plan first when the task is non-trivial.`,
+            text: `Engage phrase received: "${phrase}". A fresh project tag "${result.tag}" is live with the observer tiled beside you (merged ${result.merged} previous tag(s)). Interpret the phrase for the engage engine: "maximum resources" means use the full local model rotation aggressively (both hosts), keep context budget-balanced, and minimise any remote-model dependency. Parse the request portion and act on it with the engage tools, proposing a plan first when the task is non-trivial.`,
             delivery,
           })
         },

@@ -1,0 +1,156 @@
+import { readFileSync, writeFileSync } from "node:fs"
+import { emitEvent } from "./events"
+import { ensureMonitor } from "./monitor"
+import { log, type EngageState } from "./state"
+
+export function hc(args: string[]): string | null {
+  try {
+    const { execFileSync } = require("node:child_process") as typeof import("node:child_process")
+    return execFileSync("herbstclient", args, { encoding: "utf8", timeout: 5000 }).trim()
+  } catch {
+    return null
+  }
+}
+
+export function sanitizeTag(name: string): string {
+  const cleaned = String(name ?? "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .slice(0, 24)
+    .replace(/^-+|-+$/g, "")
+  return cleaned || "engage"
+}
+
+/** Enumerates tag names (this hlwm build exposes tags as indexed attrs). */
+export function listTags(): string[] {
+  const out: string[] = []
+  for (let i = 1; i <= 30; i++) {
+    const name = hc(["attr", `tags.${i}.name`])
+    if (!name) break
+    out.push(name)
+  }
+  return out
+}
+
+/** Finds the opencode chat client's winid: prefers the session's captured
+ * chat window (notification machinery), falls back to the first "OC |" title. */
+export function findOpencodeClient(): string | null {
+  const dump = hc(["dump"])
+  if (!dump) return null
+  const winids = dump.match(/0x[0-9a-f]+/g) ?? []
+  let preferred: string | null = null
+  try {
+    preferred = readFileSync("/tmp/opencode/notifications/chat-winid", "utf8").trim() || null
+  } catch {
+    preferred = null
+  }
+  const ocClients: string[] = []
+  for (const winid of winids) {
+    const title = hc(["attr", `clients.${winid}.title`])
+    if (title && /^OC /.test(title)) ocClients.push(winid)
+  }
+  if (preferred && ocClients.includes(preferred)) return preferred
+  return ocClients[0] ?? null
+}
+
+/**
+ * Collapses all tags into the currently viewed one (merge_tag preserves
+ * every client; the viewed tag cannot be merged away). Returns the merged
+ * count.
+ */
+export function collapseTags(): number {
+  const viewed = hc(["attr", "tags.focus.name"]) ?? listTags()[0]
+  let merged = 0
+  for (const name of listTags()) {
+    if (name === viewed) continue
+    if (hc(["merge_tag", name, viewed]) !== null) merged++
+  }
+  return merged
+}
+
+/**
+ * Allocates a fresh tag with the given name, switches to it, moves the
+ * opencode client there, and re-runs the monitor routine so the observer is
+ * tiled side by side. Finally focuses opencode for continued input.
+ */
+export async function beginProject(name?: string): Promise<{
+  tag: string
+  opencode: string | null
+  merged: number
+  detail: string
+}> {
+  const opencode = findOpencodeClient()
+  const merged = collapseTags()
+  const base = hc(["attr", "tags.focus.name"]) ?? listTags()[0]
+  const tag = sanitizeTag(name || "engage")
+  hc(["add", tag])
+  hc(["use", tag])
+  if (opencode) {
+    // clients.<winid>.tag is read-only in this build; bring re-tags the client
+    // to the currently viewed tag and focuses it.
+    hc(["bring", opencode])
+  }
+  const monitor = await ensureMonitor()
+  if (opencode) {
+    hc(["bring", opencode]) // focus opencode last for continued input
+  }
+  const detail = `fresh tag "${tag}" (merged ${merged} tag(s)); observer: ${monitor.detail}; opencode ${opencode ?? "?"} focused`
+  emitEvent("operator", "note", "system", detail)
+  return { tag, opencode, merged, detail }
+}
+
+/**
+ * Post-first-prompt adoption: runs only when no project has been started.
+ * Sets the brief from the prompt summary and renames the fresh tag to match.
+ */
+export async function adoptPrompt(
+  state: EngageState,
+  save: (state: EngageState) => Promise<void>,
+  summary: string,
+): Promise<{ started: boolean; detail: string }> {
+  if (state.project) {
+    return { started: false, detail: `project "${state.project.name}" already started` }
+  }
+  const summaryText = String(summary ?? "").trim()
+  if (!summaryText) {
+    return { started: false, detail: "empty prompt; nothing to adopt" }
+  }
+  const tag = sanitizeTag(summaryText)
+  // adopt only runs when no project exists yet, so the fresh tag is focused
+  const current = hc(["attr", "tags.focus.name"]) ?? "engage"
+  let verified = current
+  if (current && hc(["rename_tag", current, tag]) !== null) {
+    verified = hc(["attr", "tags.focus.name"]) ?? current
+    if (verified === current) {
+      // rename did not stick (invalid name) — keep the computed tag only if
+      // the wm confirmed it
+      emitEvent("operator", "note", "system", `tag rename to "${tag}" did not stick; keeping "${current}"`)
+    } else {
+      emitEvent("operator", "note", "system", `project tag renamed: ${current} -> ${verified}`)
+    }
+  }
+  state.project = { name: summaryText.slice(0, 80), tag: verified, startedAt: new Date().toISOString() }
+  state.brief = { goal: summaryText.slice(0, 300), systems: [], constraints: [] }
+  log(state, `project started: ${state.project.name} (tag ${tag})`)
+  emitEvent("operator", "note", "system", `project adopted: ${state.project.name}`)
+  await save(state)
+  return { started: true, detail: `project "${state.project.name}" started on tag "${state.project.tag}"` }
+}
+
+/** Reads the registered monitor record (shared with the monitor routine). */
+export function monitorRecord(): { pid: number; winid: string } | null {
+  try {
+    return JSON.parse(readFileSync(`${process.env.HOME}/.local/state/unsloth-engage/monitor.json`, "utf8"))
+  } catch {
+    return null
+  }
+}
+
+export function writeMonitorRecord(record: { pid: number; winid: string; ts?: string }): void {
+  try {
+    const dir = `${process.env.HOME}/.local/state/unsloth-engage`
+    writeFileSync(`${dir}/monitor.json`, JSON.stringify(record))
+  } catch {
+    /* best-effort */
+  }
+}

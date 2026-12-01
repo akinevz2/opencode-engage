@@ -15,6 +15,7 @@ export interface EngageState {
   steering: { ts: string; directive: string }[]
   feedback: { ts: string; feature: string; note: string }[]
   spec: { invariants: string[] }
+  project: { name: string; tag: string; startedAt: string } | null
   sessionId?: string
 }
 
@@ -30,6 +31,7 @@ export function emptyState(): EngageState {
   return {
     rotation: [], active: "", stats: {}, tasks: [], thread: [], summary: "", log: [],
     operatorNotes: [], usage: [], brief: null, steering: [], feedback: [], spec: { invariants: [] },
+    project: null,
   }
 }
 
@@ -63,5 +65,6 @@ export function normalize(state: EngageState, rotation: string[], threadLimit: n
   if (!Array.isArray(state.steering)) state.steering = []
   if (!Array.isArray(state.feedback)) state.feedback = []
   if (!state.spec || !Array.isArray(state.spec.invariants)) state.spec = { invariants: [] }
+  if (state.project === undefined) state.project = null
   return state
 }
