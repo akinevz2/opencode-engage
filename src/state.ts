@@ -29,6 +29,7 @@ export interface TandemState {
   thread: { role: "system" | "user" | "assistant"; content: string }[]
   summary: string
   log: string[]
+  operatorNotes: string[]
   sessionId?: string
 }
 
@@ -42,7 +43,7 @@ export const PROPOSAL_PREFIX = "proposals/"
 export const LOCK_KEY = "lock"
 
 export function emptyState(): TandemState {
-  return { rotation: [], active: "", stats: {}, proposals: [], thread: [], summary: "", log: [] }
+  return { rotation: [], active: "", stats: {}, proposals: [], thread: [], summary: "", log: [], operatorNotes: [] }
 }
 
 export async function loadState(storage: JsonStorage): Promise<TandemState> {
@@ -94,5 +95,6 @@ export function normalize(state: TandemState, rotation: string[], threadLimit: n
   if (typeof state.summary !== "string") state.summary = ""
   if (!state.stats || typeof state.stats !== "object") state.stats = {}
   if (!Array.isArray(state.log)) state.log = []
+  if (!Array.isArray(state.operatorNotes)) state.operatorNotes = []
   return state
 }

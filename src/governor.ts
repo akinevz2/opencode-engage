@@ -14,6 +14,7 @@ export interface Plan {
   description: string
   steps: string[]
   verify?: string
+  inquiries?: string[]
 }
 
 const BIG_STEPS = 3

@@ -37,9 +37,51 @@ export async function chat(
 }
 
 export function extractJson<T>(text: string): T {
-  const match = text.match(/\{[\s\S]*\}/)
-  if (!match) throw new Error("no JSON in reply")
-  return JSON.parse(match[0]) as T
+  const source = String(text ?? "")
+  const start = source.indexOf("{")
+  if (start < 0) throw new Error("no JSON in reply")
+  const base = source.slice(start)
+  const attempts: string[] = [base]
+  const lastBrace = base.lastIndexOf("}")
+  if (lastBrace >= 0 && lastBrace < base.length - 1) {
+    attempts.unshift(base.slice(0, lastBrace + 1)) // trailing prose candidate first
+  }
+  for (const attempt of attempts) {
+    try {
+      return JSON.parse(attempt) as T
+    } catch {
+      /* try the next shape */
+    }
+  }
+  // Tolerate truncation (finish_reason=length): close open containers.
+  const closers: string[] = []
+  let inString = false
+  let escaped = false
+  for (const ch of base) {
+    if (escaped) {
+      escaped = false
+      continue
+    }
+    if (ch === "\\") {
+      escaped = true
+      continue
+    }
+    if (ch === '"') inString = !inString
+    if (inString) continue
+    if (ch === "{") closers.push("}")
+    else if (ch === "[") closers.push("]")
+    else if (ch === "}" || ch === "]") closers.pop()
+  }
+  const head = base.replace(/,\s*$/, "") + (inString ? '"' : "")
+  const closersJoined = closers.reverse().join("")
+  try {
+    return JSON.parse(head + closersJoined) as T
+  } catch {
+    // Dangling key (string at head end, no colon/value): null it out.
+    return JSON.parse(
+      head.replace(/"(?:[^"\\]|\\.)"$/, '$&: null') + closersJoined,
+    ) as T
+  }
 }
 
 export async function chatJson<T>(

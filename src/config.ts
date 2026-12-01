@@ -13,6 +13,7 @@ export interface TandemOptions {
   schedule?: { enabled?: boolean; intervalMinutes?: number }
   maxPendingProposals?: number
   stateThreadLimit?: number
+  reconDbPath?: string
 }
 
 export interface Endpoint {
@@ -31,6 +32,7 @@ export interface TandemConfig {
   schedule: { enabled: boolean; intervalMinutes: number }
   maxPendingProposals: number
   stateThreadLimit: number
+  reconDbPath: string
 }
 
 export const DEFAULTS = {
@@ -88,5 +90,7 @@ export function resolveConfig(options: TandemOptions = {}): TandemConfig {
     },
     maxPendingProposals: options.maxPendingProposals ?? DEFAULTS.maxPendingProposals,
     stateThreadLimit: options.stateThreadLimit ?? DEFAULTS.stateThreadLimit,
+    reconDbPath:
+      options.reconDbPath ?? `${homedir()}/.local/state/unsloth-tandem/recon.db`,
   }
 }
