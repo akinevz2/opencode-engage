@@ -145,9 +145,23 @@ export async function beginProject(name?: string): Promise<{
     hc(["bring", opencode])
   }
   const monitor = await ensureMonitor(name)
+  // the opencode agent window takes 1/3 of the width; the observer the rest.
+  // hlwm's split moves the FOCUSED client into the new frame — the observer
+  // is focused after its tile, so the split places the OBSERVER right at 2/3
+  // and leaves opencode left at 1/3.
   if (opencode) {
-    hc(["bring", opencode]) // focus opencode last for continued input
+    hc(["split", "horizontal", "0.3333"])
+    const fraction = hc(["attr", "tags.focus.tiling.root.fraction"])
+    if (fraction !== "0.3333") hc(["attr", "tags.focus.tiling.root.fraction", "0.3333"])
+    // the split creates an EMPTY neighbour frame: move the observer into it
+    // (focus then shift right), leaving opencode left at 1/3, focused
+    if (monitor.winid) {
+      hc(["jumpto", monitor.winid])
+      hc(["shift", "right"])
+    }
+    hc(["jumpto", opencode])
   }
+
   // stash other opencode-session windows that the setup pulled onto the tag
   for (const winid of otherOpencodeClients(opencode)) {
     const tag = hc(["attr", `clients.${winid}.tag`])

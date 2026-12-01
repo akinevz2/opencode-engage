@@ -167,22 +167,71 @@ function drawPane(
   const titleLine = `┤ ${truncate(title, w - 6)} ├`
   const at = x + Math.max(1, Math.floor((w - titleLine.length) / 2))
   out.push(`\x1b[${y};${at}H${titleLine}`)
-  // content rows
+  // content rows: each event is a paragraph — a single leftmost-gutter
+  // timestamp on its first line, kind delimiters between paragraphs, and
+  // word-wrapped lines (code keeps its indentation, long tokens break)
+  const GUTTER = 11
   const innerW = w - 4
   const rows = h - 2
   const rendered: string[] = []
-  for (const ev of events.slice(-rows * 2)) {
-    const time = ev.ts.slice(11, 19)
-    const prefix = `${DIM}${time} ${ev.kind.slice(0, 4)}${RESET} `
-    for (const piece of String(ev.text).split("\n")) {
-      if (!piece.trim()) continue
-      rendered.push(`${prefix}${colorFor(ev)}${truncate(piece, innerW - 12)}${RESET}`)
+  let prevKind: string | null = null
+  for (const ev of events.slice(-rows * 3)) {
+    if (ev.kind !== prevKind) {
+      rendered.push(`${DIM}------ ${ev.kind} ------${RESET}`)
+      prevKind = ev.kind
     }
+    const color = colorFor(ev)
+    const wrapped = wrapText(ev.text, Math.max(16, innerW - GUTTER))
+    wrapped.forEach((line, i) => {
+      if (i === 0) {
+        rendered.push(`[${ev.ts.slice(11, 19)}] ${color}${line}${RESET}`)
+      } else {
+        rendered.push(`${" ".repeat(GUTTER)}${color}${line}${RESET}`)
+      }
+    })
   }
   const visible = rendered.slice(-rows)
   for (let i = 0; i < rows; i++) {
     out.push(`\x1b[${y + 1 + i};${x + 1}H ${visible[i] ?? ""}\x1b[K`)
   }
+}
+
+/**
+ * Re-wraps a markdown/plaintext block to the given width: greedy word wrap
+ * that preserves each line's leading whitespace as the hanging indent (code
+ * stays legibly indented), and hard-breaks tokens that cannot fit at all.
+ */
+export function wrapText(text: string, width: number): string[] {
+  const out: string[] = []
+  for (const raw of String(text).split("\n")) {
+    const pad = (raw.match(/^ */)?.[0] ?? "").slice(0, Math.max(0, width - 4))
+    const body = raw.trim()
+    if (!body) {
+      out.push("")
+      continue
+    }
+    const avail = Math.max(8, width - pad.length)
+    let current = pad
+    for (const word of body.split(" ")) {
+      let piece = word
+      while (piece.length > avail) {
+        if (current.trim()) out.push(current)
+        out.push(pad + piece.slice(0, avail))
+        piece = piece.slice(avail)
+        current = pad
+      }
+      if (!current.trim()) {
+        current = pad + piece
+      } else if (current.length + 1 + piece.length <= pad.length + avail) {
+        current += " " + piece
+      } else {
+        out.push(current)
+        current = pad + piece
+      }
+    }
+    out.push(current)
+  }
+  return out
 }
 
 function submitSteer(): void {
@@ -202,7 +251,8 @@ function emitOperatorLocally(text: string): void {
   pushEvent({ ts: new Date().toISOString(), host: "operator", kind: "steer", role: "user", text })
 }
 
-// ---- main loop ----
+// ---- main loop (only when executed directly; imports stay side-effect free) ----
+if (import.meta.main) {
 process.stdout.write(ALT)
 // the hlwm client title mirrors the running command: keep it identifiable
 process.stdout.write(`\x1b]0;opencode-engage-tui ${projectName || "engage"}\x07`)
@@ -327,3 +377,4 @@ try {
 }
 
 render()
+}
