@@ -49,6 +49,24 @@ export async function probeNode(address: string, port: number, token?: string): 
     probe.vramGb = hardware.gpu.vram_total_gb
   }
 
+  // multi-GPU nodes: the visibility endpoint lists every device — sum them
+  // (the hardware endpoint only reports the primary GPU)
+  const visibility = (await getJson(`${base}/api/system/gpu-visibility`, token)) as
+    | { devices?: { name?: string; memory_total_gb?: number }[] }
+    | null
+  if (visibility?.devices?.length) {
+    const total = visibility.devices.reduce((n, d) => n + (d.memory_total_gb ?? 0), 0)
+    if (total > 0) {
+      probe.vramGb = Math.round(total * 100) / 100
+      const names = visibility.devices.map((d) => d.name ?? "").filter(Boolean)
+      const counts = new Map<string, number>()
+      for (const name of names) counts.set(name, (counts.get(name) ?? 0) + 1)
+      probe.gpuName = [...counts.entries()]
+        .map(([name, count]) => (count > 1 ? `${count}x ${name}` : name))
+        .join(", ")
+    }
+  }
+
   const models = (await getJson(`${base}/v1/models`, token)) as
     | { data?: { id: string }[] }
     | null
