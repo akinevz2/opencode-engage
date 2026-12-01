@@ -238,7 +238,12 @@ export default Plugin.define({
         description: "Collapse all tags into the current view, allocate a fresh tag (named after the project when given), move the opencode client there, spawn/focus the observer tiled side by side, and focus opencode for continued input",
         input: schema({ name: { type: "string" } }),
         options: { namespace: "engage", codemode: true },
-        execute: async ({ name }) => {
+        execute: async ({ name }, context) => {
+          // workspace routines are bound to the engage session: another
+          // opencode session invoking this must not hijack the workspace
+          if (process.env.OPENCODE_SESSION_ID && context.sessionID !== process.env.OPENCODE_SESSION_ID) {
+            return ok("engage is bound to another session — workspace setup refused here.")
+          }
           const state = await getState()
           const result = await beginProject(name ? String(name) : undefined, state.sessionAgentWinid ?? null)
           if (name) {
@@ -482,6 +487,17 @@ export default Plugin.define({
         description: "Invoke the local delegation engine — e.g. /engage maximum resources",
         execute: async ({ sessionID, prompt, delivery }) => {
           const phrase = String(prompt.text ?? "").trim()
+          // /engage ALWAYS constructs a new project workspace — but only in
+          // the session that owns the engage engine; other sessions get a
+          // forward-only notice (their windows are never touched).
+          if (process.env.OPENCODE_SESSION_ID && sessionID !== process.env.OPENCODE_SESSION_ID) {
+            await c.session.prompt({
+              sessionID,
+              text: `Engage phrase received: "${phrase}". The engage engine is bound to another session — workspace setup was skipped here; this session's windows are untouched.`,
+              delivery,
+            })
+            return
+          }
           // /engage ALWAYS constructs a new project workspace: collapse,
           // fresh tag, observer — the previous project's tag is set aside by
           // the collapse and its record is superseded by the adoption below.
