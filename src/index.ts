@@ -4,7 +4,7 @@ import { runDelegate, compactMemory } from "./delegate"
 import { applyOperations } from "./patcher"
 import { resolveSafe } from "./patcher"
 import { ensureMonitor } from "./monitor"
-import { beginProject, adoptPrompt } from "./project"
+import { beginProject, adoptPrompt, focusCompanion, focusSessionChat } from "./project"
 import { notifyProposal } from "./notify"
 import {
   openReconDb,
@@ -28,6 +28,13 @@ interface EngageCtx {
     create(input?: { title?: string }): Promise<{ id?: string }>
     synthetic(input: { sessionID: string; text: string }): Promise<unknown>
     prompt(input: { sessionID: string; text: string; delivery?: "steer" | "queue" }): Promise<unknown>
+  }
+  event: {
+    subscribe(options?: { signal?: AbortSignal }): AsyncIterable<{
+      type: string
+      data?: { sessionID?: string }
+      properties?: { sessionID?: string }
+    }>
   }
   command: {
     transform(callback: (editor: CommandEditor) => void): Promise<unknown>
@@ -113,6 +120,56 @@ export default Plugin.define({
     }
     const save = (state: EngageState) => saveState(storage, state)
 
+    // ── agent-turn focus discipline ─────────────────────────────────────
+    // when an engage workload is delegated during a turn, focus moves to the
+    // companion terminal (the streams are the show); when the turn ends —
+    // work finished, a question handed back, or the loop interrupted — focus
+    // returns to the session's opencode window.
+    const turn = { engaged: false }
+    let controller: AbortController | null = null
+    try {
+      controller = new AbortController()
+      const events = c.event.subscribe({ signal: controller.signal })
+      void (async () => {
+        try {
+          for await (const event of events) {
+            const type = event?.type ?? ""
+            const sid =
+              event?.data?.sessionID ??
+              (event as { properties?: { sessionID?: string } }).properties?.sessionID
+            if (sid && process.env.OPENCODE_SESSION_ID && sid !== process.env.OPENCODE_SESSION_ID) {
+              continue
+            }
+            if (type === "session.execution.started") {
+              turn.engaged = false
+              continue
+            }
+            if (
+              type === "session.execution.succeeded" ||
+              type === "session.execution.failed" ||
+              type === "session.execution.interrupted"
+            ) {
+              if (turn.engaged) {
+                turn.engaged = false
+                const state = await getState()
+                if (state.project) {
+                  const detail = focusSessionChat()
+                  log(state, `turn end (${type.replace("session.execution.", "")}): ${detail}`)
+                  await save(state)
+                }
+              }
+            }
+          }
+        } catch (e) {
+          if ((e as Error).name !== "AbortError") {
+            /* event stream errors are non-fatal; the discipline is best-effort */
+          }
+        }
+      })()
+    } catch {
+      controller = null
+    }
+
     await c.tool.transform((editor) => {
       editor.namespace({
         name: "engage",
@@ -132,12 +189,23 @@ export default Plugin.define({
           if (!db) return ok(`store unavailable: ${dbError}`)
           const state = await getState()
           const dir = String(workdir || c.location.directory)
-          const outcome = await runDelegate(
-            config,
-            state,
-            storage,
-            { task: String(task), workdir: dir, files: Array.isArray(files) ? (files as string[]) : undefined },
-          )
+          // workload launch: focus follows the streams to the companion
+          // terminal; the focus returns when the workload hands back (below)
+          const companion = focusCompanion()
+          turn.engaged = true
+          let outcome: Awaited<ReturnType<typeof runDelegate>>
+          try {
+            outcome = await runDelegate(
+              config,
+              state,
+              storage,
+              { task: String(task), workdir: dir, files: Array.isArray(files) ? (files as string[]) : undefined },
+            )
+          } finally {
+            turn.engaged = true
+            const back = focusSessionChat()
+            log(state, `delegate focus: ${companion} -> ${back}`)
+          }
           await save(state)
           if (outcome.kind === "none") return ok(outcome.reason)
           const failedPreviews = outcome.task.preview.filter((p) => !p.ok)

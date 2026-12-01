@@ -216,3 +216,36 @@ export function writeMonitorRecord(record: { pid: number; winid: string; ts?: st
     /* best-effort */
   }
 }
+
+/** Focus the project's companion terminal (the observer TUI). */
+export function focusCompanion(): string {
+  const record = monitorRecord()
+  if (!record?.winid) return "no companion registered"
+  if (hc(["jumpto", record.winid]) !== null) return `companion ${record.winid} focused`
+  return "companion focus failed"
+}
+
+/** Focus the engage session's opencode chat window (the client on the
+ * project tag that is not the companion; falls back to the session capture). */
+export function focusSessionChat(): string {
+  const record = monitorRecord()
+  if (record?.winid) {
+    const tag = hc(["attr", `clients.${record.winid}.tag`])
+    if (tag) {
+      const dump = hc(["dump", tag]) ?? ""
+      for (const winid of dump.match(/0x[0-9a-f]+/g) ?? []) {
+        if (winid === record.winid) continue
+        if (hc(["attr", `clients.${winid}.winid`]) === winid) {
+          if (hc(["jumpto", winid]) !== null) return `session chat ${winid} focused`
+        }
+      }
+    }
+  }
+  try {
+    const chatWin = readFileSync("/tmp/opencode/notifications/chat-winid", "utf8").trim()
+    if (chatWin && hc(["jumpto", chatWin]) !== null) return `session chat ${chatWin} focused (capture fallback)`
+  } catch {
+    /* no capture */
+  }
+  return "session chat window not found"
+}
