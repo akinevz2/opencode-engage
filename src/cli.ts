@@ -16,6 +16,7 @@ import { resolveConfig, type EngageOptions } from "./config"
 import { openReconDb, seedIfEmpty, jsonStorage, type ReconDb } from "./recondb"
 import { loadState, log, normalize, saveState } from "./state"
 import { runDelegate, compactMemory } from "./delegate"
+import { saveStoredConfig, type MachineConfig } from "./config"
 import { applyOperations } from "./patcher"
 import { ensureMonitor } from "./monitor"
 import { beginProject, adoptPrompt } from "./project"
@@ -196,6 +197,43 @@ async function main(): Promise<number> {
       log(state, `spec via cli: +${added.length} -${dropped.length} (total ${state.spec.invariants.length})`)
       await saveState(storage, state)
       console.log(JSON.stringify({ added, dropped, invariants: state.spec.invariants }, null, 2))
+      return 0
+    }
+    case "configure": {
+      // non-interactive: explicit address:port args, auto model selection
+      // (first model per node); the in-session /engage-configure offers the
+      // question-driven fine selection
+      const targets = args.filter((a) => !a.startsWith("--")).map((a) => {
+        const [address, port] = a.split(":")
+        return { address, port: Number(port) || 11434 }
+      })
+      if (targets.length === 0 || targets.length > 2) {
+        console.log("usage: cli.ts configure <address:port> [<address:port>]  (1-2 machines)")
+        return 2
+      }
+      const { probeNode } = await import("./probe")
+      const machines: MachineConfig[] = []
+      for (const t of targets) {
+        const result = await probeNode(t.address, t.port)
+        if (result.error) {
+          console.log(`${t.address}:${t.port}: ${result.error}`)
+          continue
+        }
+        machines.push({
+          address: t.address,
+          port: t.port,
+          role: "implementer",
+          preferredModel: result.models[0] ?? "",
+          models: result.models,
+          vramGb: result.vramGb,
+          gpuName: result.gpuName,
+        })
+        console.log(`${t.address}:${t.port}: unsloth=${result.unsloth} vram=${result.vramGb ?? "?"}GB models=${result.models.length}`)
+      }
+      machines.sort((a, b) => (b.vramGb ?? 0) - (a.vramGb ?? 0))
+      if (machines.length > 0) machines[0].role = "planner"
+      saveStoredConfig({ machines }, config.engageDbPath)
+      console.log(JSON.stringify({ stored: machines }, null, 2))
       return 0
     }
     case "status": {

@@ -5,6 +5,8 @@ import { applyOperations } from "./patcher"
 import { resolveSafe } from "./patcher"
 import { ensureMonitor } from "./monitor"
 import { beginProject, adoptPrompt, focusCompanion, focusSessionChat } from "./project"
+import { probeNode } from "./probe"
+import { readStoredConfig, saveStoredConfig, type MachineConfig } from "./config"
 import { notifyProposal } from "./notify"
 import {
   openReconDb,
@@ -231,6 +233,71 @@ export default Plugin.define({
         execute: async () => {
           const result = await ensureMonitor()
           return ok(result.detail)
+        },
+      })
+      editor.add({
+        name: "probe",
+        description: "Inspect a node for Unsloth presence, VRAM (through the Unsloth API — no SSH; an SSH stub comes later) and its OpenAI-compatible model list",
+        input: schema({ address: { type: "string" }, port: { type: "number" }, token: { type: "string" } }, ["address", "port"]),
+        options: { namespace: "engage", codemode: true },
+        execute: async ({ address, port, token }) => {
+          const result = await probeNode(String(address), Number(port), token ? String(token) : undefined)
+          return ok(JSON.stringify(result, null, 2))
+        },
+      })
+      editor.add({
+        name: "config_set",
+        description: "Persist the machine configuration: probes every machine, assigns roles by VRAM (biggest = planner, rest = implementers), stores it in the singleton SQLite store. Ask the user (question tool) for the values first",
+        input: schema({
+          machines: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                address: { type: "string" },
+                port: { type: "number" },
+                token: { type: "string" },
+                preferredModel: { type: "string" },
+              },
+              required: ["address", "port"],
+              additionalProperties: false,
+            },
+          },
+        }, ["machines"]),
+        options: { namespace: "engage", codemode: true },
+        execute: async ({ machines }) => {
+          if (!config) return ok(`not configured: ${configError}`)
+          const list = Array.isArray(machines) ? (machines as { address?: string; port?: number; token?: string; preferredModel?: string }[]) : []
+          const probed: MachineConfig[] = []
+          for (const m of list.slice(0, 2)) {
+            const result = await probeNode(String(m.address), Number(m.port), m.token ? String(m.token) : undefined)
+            const machine: MachineConfig = {
+              address: String(m.address),
+              port: Number(m.port),
+              token: m.token ? String(m.token) : undefined,
+              vramGb: result.vramGb,
+              gpuName: result.gpuName,
+              role: "implementer",
+              preferredModel: m.preferredModel ? String(m.preferredModel) : (result.models[0] ?? ""),
+              models: result.models,
+            }
+            probed.push(machine)
+          }
+          // the biggest-VRAM node plans; the rest implement
+          probed.sort((a, b) => (b.vramGb ?? 0) - (a.vramGb ?? 0))
+          if (probed.length > 0) probed[0].role = "planner"
+          saveStoredConfig({ machines: probed }, config.engageDbPath)
+          return ok(JSON.stringify({ stored: probed }, null, 2))
+        },
+      })
+      editor.add({
+        name: "config_get",
+        description: "Show the persisted machine configuration (roles, VRAM, preferred models)",
+        input: schema({}),
+        options: { namespace: "engage", codemode: true },
+        execute: async () => {
+          if (!config) return ok(`not configured: ${configError}`)
+          return ok(JSON.stringify(readStoredConfig(config.engageDbPath) ?? { machines: [] }, null, 2))
         },
       })
       editor.add({
@@ -482,6 +549,34 @@ export default Plugin.define({
     })
 
     await c.command.transform((editor) => {
+      editor.add({
+        name: "configure",
+        description: "Configure the engage machines: gather addresses/ports/tokens and preferred models via the question tool, probe for Unsloth + VRAM, persist roles (biggest VRAM = planner)",
+        execute: async ({ sessionID, prompt, delivery }) => {
+          if (process.env.OPENCODE_SESSION_ID && sessionID !== process.env.OPENCODE_SESSION_ID) {
+            await c.session.prompt({
+              sessionID,
+              text: "The engage configure flow is bound to another session — skipped here.",
+              delivery,
+            })
+            return
+          }
+          await c.session.prompt({
+            sessionID,
+            text: [
+              "Run the engage CONFIGURE flow with the user (two machines, hard-coded count):",
+              '1. Ask the user via the question tool, for EACH of the two machines, for: the machine address (hostname or IP), the OpenAI-compatible port (default 11434), and the API token if the node requires one (answer may be "env:NAME" to reference an environment variable, or "none").',
+              "2. Inspect each node with the engage_probe tool — it reports Unsloth presence, VRAM (through the Unsloth API, no SSH) and the node's model list.",
+              "3. Ask the user which model to PREFER on each node (offer the probed model list as options).",
+              "4. Persist everything with the engage_config_set tool. Roles are assigned automatically: the biggest-VRAM node becomes the planner, the rest become implementers.",
+              prompt.text.trim() ? `Operator note: ${prompt.text}` : "",
+            ]
+              .filter(Boolean)
+              .join("\n"),
+            delivery,
+          })
+        },
+      })
       editor.add({
         name: "engage",
         description: "Invoke the local delegation engine — e.g. /engage maximum resources",

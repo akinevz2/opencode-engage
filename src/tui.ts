@@ -105,6 +105,27 @@ function pushEvent(ev: EngageEvent): void {
   if (pane.length > 500) pane.splice(0, pane.length - 500)
 }
 
+// pane titles follow the persisted machine configuration (planner vs
+// implementer addresses); fallback to the generic names when unconfigured
+let plannerTitle = "ws-rarebox — planner/reviewer"
+let implementerTitle = "ws-minifridge — implementer"
+try {
+  const { Database } = require("bun:sqlite") as typeof import("bun:sqlite")
+  const db = new Database(join(homedir(), ".local/state/unsloth-engage/engage.db"), { readonly: true })
+  const row = db.query("SELECT value FROM kv WHERE key = 'config'").get() as { value: string } | null
+  db.close()
+  if (row) {
+    const machines = (JSON.parse(row.value) as { machines: { address: string; role: string }[] }).machines
+    const planner = machines.find((m) => m.role === "planner") ?? machines[0]
+    const impl = machines.find((m) => m !== planner)
+    plannerTitle = `${planner.address} — planner/reviewer`
+    if (impl) implementerTitle = `${impl.address} — implementer`
+    else implementerTitle = `${planner.address} — implementer`
+  }
+} catch {
+  /* unconfigured: keep the generic titles */
+}
+
 // ---- rendering ----
 let lastFrame = ""
 let lastGeometry = ""
@@ -128,12 +149,12 @@ function render(): void {
   const gridH = rows - operatorStrip - 1
   if (sideBySide) {
     const halfW = Math.floor(cols / 2)
-    drawPane(halfW, gridH, "ws-rarebox — planner/reviewer", panes["ws-rarebox"], 1, 1, parts)
-    drawPane(cols - halfW + 1, gridH, "ws-minifridge — implementer", panes["ws-minifridge"], halfW + 1, 1, parts)
+    drawPane(halfW, gridH, plannerTitle, panes["ws-rarebox"], 1, 1, parts)
+    drawPane(cols - halfW + 1, gridH, implementerTitle, panes["ws-minifridge"], halfW + 1, 1, parts)
   } else {
     const halfH = Math.floor(gridH / 2)
-    drawPane(cols, halfH, "ws-rarebox — planner/reviewer", panes["ws-rarebox"], 1, 1, parts)
-    drawPane(cols, gridH - halfH + 1, "ws-minifridge — implementer", panes["ws-minifridge"], 1, halfH, parts)
+    drawPane(cols, halfH, plannerTitle, panes["ws-rarebox"], 1, 1, parts)
+    drawPane(cols, gridH - halfH + 1, implementerTitle, panes["ws-minifridge"], 1, halfH, parts)
   }
 
   // operator strip + input
