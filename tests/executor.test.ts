@@ -15,6 +15,7 @@ const cfg: TandemConfig = {
   maxPendingProposals: 3,
   stateThreadLimit: 12,
   reconDbPath: ":memory:",
+  contextStrategy: "frontload",
 }
 
 const op = (method: string, path: string): Operation => ({ method, path })
