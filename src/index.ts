@@ -1,36 +1,22 @@
 import { Plugin } from "@opencode/plugin"
 import { resolveConfig, type TandemConfig, type TandemOptions } from "./config"
-import { runStep } from "./pipeline"
-import { forceCompact } from "./compact"
-import { executeOperations, guardOperations } from "./executor"
+import { runDelegate, compactMemory } from "./delegate"
+import { applyOperations } from "./patcher"
+import { resolveSafe } from "./patcher"
 import { notifyProposal } from "./notify"
-import { reconRound, runRecon, proposePaths } from "./recon"
-import { inquire } from "./inquiry"
 import {
   openReconDb,
   seedIfEmpty,
   jsonStorage,
-  listPaths,
-  listPathsDetailed,
-  addPath,
-  removePath,
   migrateLegacy,
   type ReconDb,
 } from "./recondb"
-import {
-  getProposal,
-  loadState,
-  LOCK_KEY,
-  log,
-  normalize,
-  saveState,
-  type Proposal,
-  type TandemState,
-} from "./state"
-import { applyProposal, rejectProposal } from "./apply"
+import { getTask, markTask, saveTask } from "./tasks"
+import { loadState, log, normalize, saveState, type TandemState } from "./state"
 
 /** Narrow view of the plugin context we rely on. */
 interface TandemCtx {
+  location: { directory: string }
   storage: {
     get(key: string): Promise<unknown>
     set(key: string, value: unknown): Promise<void>
@@ -39,7 +25,16 @@ interface TandemCtx {
   session: {
     create(input?: { title?: string }): Promise<{ id?: string }>
     synthetic(input: { sessionID: string; text: string }): Promise<unknown>
-    prompt(input: { sessionID: string; text: string; delivery?: "steer" | "queue" }): Promise<unknown>
+  }
+  permission: {
+    assert(input: {
+      sessionID?: string
+      agent?: string
+      source?: unknown
+      action: string
+      resources: string[]
+      save?: string[]
+    }): Promise<void>
   }
   tool: {
     transform(callback: (editor: ToolEditor) => void): Promise<unknown>
@@ -64,8 +59,6 @@ interface ToolContext {
   id: string
   agent?: string
 }
-
-const LOCK_STALE_MS = 15 * 60 * 1000
 
 function schema(properties: Record<string, unknown>, required: string[] = []): Record<string, unknown> {
   return { type: "object", properties, required, additionalProperties: false }
@@ -92,7 +85,6 @@ export default Plugin.define({
       try {
         db = openReconDb(config.reconDbPath)
         seedIfEmpty(db)
-        // One-time migration from legacy plugin storage into the SQLite kv.
         await migrateLegacy(c.storage, jsonStorage(db)).catch(() => {})
       } catch (e) {
         dbError = (e as Error).message
@@ -105,184 +97,140 @@ export default Plugin.define({
       const state = await loadState(storage)
       return config ? normalize(state, config.rotation, config.stateThreadLimit) : state
     }
-
-    let busy = false
-    const tick = async (source: string, context?: ToolContext): Promise<string> => {
-      if (!config) return `not configured: ${configError}`
-      if (busy) return "busy"
-      busy = true
-      try {
-        const lock = (await storage.get(LOCK_KEY)) as { since?: number } | null
-        if (lock && typeof lock.since === "number" && Date.now() - lock.since < LOCK_STALE_MS) {
-          return "skipped: another step is running"
-        }
-        await storage.set(LOCK_KEY, { since: Date.now() })
-        try {
-          const state = await getState()
-          // Re-reason notes forward into the session as queued messages so the
-          // session agent surfaces them to the operator via the question tool.
-          const operator = context
-            ? (text: string) =>
-                c.session
-                  .prompt({ sessionID: context.sessionID, text, delivery: "queue" })
-                  .then(() => undefined)
-                  .catch(() => undefined)
-            : undefined
-          const outcome = await runStep(config, state, storage, db, operator)
-          await saveState(storage, state)
-          const notesSuffix = outcome.notes.length
-            ? `\n\nOperator re-reason notes (surface these via the question tool):\n${outcome.notes.join("\n\n")}`
-            : ""
-          if (outcome.kind === "proposal") {
-            notifyProposal(outcome.proposal.title, `${outcome.proposal.target} — proposal ${outcome.proposal.id} ready for approval`)
-            const announce = await announceProposal(c, state, outcome.proposal)
-            await saveState(storage, state)
-            return `proposal ${outcome.proposal.id} (${outcome.proposal.target}: ${outcome.proposal.title})${announce ? `; ${announce}` : ""}${notesSuffix}`
-          }
-          return `${outcome.reason}${notesSuffix}`
-        } finally {
-          await storage.set(LOCK_KEY, { since: 0 }).catch(() => {})
-        }
-      } finally {
-        busy = false
-      }
-    }
-
-    const announceProposal = async (
-      c2: TandemCtx,
-      state: TandemState,
-      proposal: Proposal,
-    ): Promise<string> => {
-      try {
-        if (!state.sessionId) {
-          const created = await c2.session.create({ title: "unsloth-tandem" })
-          state.sessionId = created?.id
-        }
-        if (!state.sessionId) return "no session for announcement"
-        const ui = proposal.requiresUi ? " (needs the Unsloth UI)" : ""
-        await c2.session.synthetic({
-          sessionID: state.sessionId,
-          text: `unsloth-tandem: new API-configuration proposal ${proposal.id} — ${proposal.target}: ${proposal.title}${ui}. Implementer: ${proposal.implementer}. Review with tandem_show; apply with tandem_approve ${proposal.id}.`,
-        })
-        return `announced in session ${state.sessionId}`
-      } catch (e) {
-        return `announcement failed: ${(e as Error).message}`
-      }
-    }
+    const save = (state: TandemState) => saveState(storage, state)
 
     await c.tool.transform((editor) => {
       editor.namespace({
         name: "tandem",
-        description: "Unsloth tandem hardening pipeline (recon on both models in parallel, plan on ws-rarebox GLM-4.7-Flash, implement on ws-minifridge with rotating models and predictive context compaction, cross-model inquiry loop, review, then apply approved configuration over the Unsloth API)",
+        description: "Local-compute development delegation: the main session plans and reviews, local models implement file changes with budget-balanced context (relevance-ranked workspace recon, gated injection, predictive compaction). Propose -> review -> approve -> apply.",
       })
       editor.add({
-        name: "step",
-        description: "Run one tandem pass: plan -> (inquiries) -> parallel recon -> implement -> (inquiry loop with knowledge ejection) -> review; returns an API-configuration proposal when the reviewer accepts",
-        input: schema({}),
-        options: { namespace: "tandem", codemode: true },
-        execute: async (_input, context) => ok(await tick("tool", context)),
-      })
-      editor.add({
-        name: "loop",
-        description: "Rapid prototyping driver: run several tandem passes back-to-back and report each outcome",
-        input: schema({ passes: { type: "number" } }),
-        options: { namespace: "tandem", codemode: true },
-        execute: async ({ passes }) => {
-          const count = Math.max(1, Math.min(10, Number(passes) || 2))
-          const lines: string[] = []
-          for (let i = 0; i < count; i++) {
-            const result = await tick("loop")
-            lines.push(`pass ${i + 1}/${count}: ${result}`)
-          }
-          return ok(lines.join("\n"))
-        },
-      })
-      editor.add({
-        name: "recon",
-        description: "Run a reconnaissance round: both models propose read-only probes in parallel over the SQLite probe catalog, then the probes execute against the target host; results feed back into the catalog rankings",
-        input: schema({ target: { type: "string", enum: ["ws-rarebox", "ws-minifridge"] }, goal: { type: "string" } }, ["target"]),
-        options: { namespace: "tandem", codemode: true },
-        execute: async ({ target, goal }) => {
-          if (!config) return ok(`not configured: ${configError}`)
-          const state = await getState()
-          const models = { rarebox: config.planner, minifridge: state.active }
-          const bundle = await reconRound(
-            config,
-            models,
-            String(target),
-            String(goal ?? "general reconnaissance of the current configuration state"),
-            db,
-          ).catch((e) => ({ error: (e as Error).message }))
-          await saveState(storage, state)
-          return ok(JSON.stringify(bundle, null, 2).slice(0, 8000))
-        },
-      })
-      editor.add({
-        name: "probe",
-        description: "Execute specific read-only GET paths against a target host (guard-filtered); results feed the probe catalog",
-        input: schema({ target: { type: "string", enum: ["ws-rarebox", "ws-minifridge"] }, paths: { type: "array", items: { type: "string" } } }, ["target", "paths"]),
-        options: { namespace: "tandem", codemode: true },
-        execute: async ({ target, paths }) => {
-          if (!config) return ok(`not configured: ${configError}`)
-          const input = Array.isArray(paths) ? (paths as string[]) : []
-          const guard = guardOperations(input.map((path) => ({ method: "GET", path })))
-          if (!guard.ok) return ok(`guard rejected: ${JSON.stringify(guard.rejected, null, 2)}`)
-          const bundle = await runRecon(config, String(target), input, db)
-          return ok(JSON.stringify(bundle, null, 2).slice(0, 8000))
-        },
-      })
-      editor.add({
-        name: "recon_paths",
-        description: "Inspect or mutate the SQLite probe catalog: list (with rankings), add, or remove read-only probe paths",
+        name: "delegate",
+        description: "Delegate one implementation task to the local implementer model. Workspace files are recon'd, relevance-ranked and budget-gated into its context; the model returns previewed file operations (never applied directly). Review with tandem_show, then apply with the operator's approval.",
         input: schema({
-          add: { type: "array", items: { type: "string" } },
-          remove: { type: "array", items: { type: "string" } },
-        }),
+          task: { type: "string" },
+          workdir: { type: "string" },
+          files: { type: "array", items: { type: "string" } },
+        }, ["task"]),
         options: { namespace: "tandem", codemode: true },
-        execute: async ({ add, remove }) => {
-          if (!db) return ok(`probe catalog unavailable: ${dbError}`)
-          const added: string[] = []
-          const removed: string[] = []
-          const rejected: { path: string; reason: string }[] = []
-          for (const path of Array.isArray(add) ? (add as string[]) : []) {
-            if (guardOperations([{ method: "GET", path }]).ok) {
-              if (addPath(db, path, "manual")) added.push(path)
-            } else {
-              rejected.push({ path, reason: "failed the read-only guard" })
-            }
-          }
-          for (const path of Array.isArray(remove) ? (remove as string[]) : []) {
-            if (removePath(db, path)) removed.push(path)
-          }
-          return ok(JSON.stringify({ added, removed, rejected, catalog: listPathsDetailed(db) }, null, 2).slice(0, 8000))
-        },
-      })
-      editor.add({
-        name: "inquire",
-        description: "Cross-model inquiry: ask the other model whether it has observed an abstract state-shape configuration; an unsure/negative answer re-runs investigation (fresh parallel recon) and ejects previous knowledge from the implementer thread via compaction",
-        input: schema({
-          question: { type: "string" },
-          direction: { type: "string", enum: ["implementer-asks-planner", "planner-asks-implementer"] },
-        }, ["question"]),
-        options: { namespace: "tandem", codemode: true },
-        execute: async ({ question, direction }) => {
+        execute: async ({ task, workdir, files }) => {
           if (!config) return ok(`not configured: ${configError}`)
+          if (!db) return ok(`store unavailable: ${dbError}`)
           const state = await getState()
-          const result = await inquire(
+          const dir = String(workdir || c.location.directory)
+          const outcome = await runDelegate(
             config,
             state,
-            String(question),
-            direction === "planner-asks-implementer" ? "planner-asks-implementer" : "implementer-asks-planner",
-            [],
-            db,
+            storage,
+            { task: String(task), workdir: dir, files: Array.isArray(files) ? (files as string[]) : undefined },
           )
-          await saveState(storage, state)
-          return ok(JSON.stringify(result, null, 2))
+          await save(state)
+          if (outcome.kind === "none") return ok(outcome.reason)
+          const failedPreviews = outcome.task.preview.filter((p) => !p.ok)
+          return ok(
+            [
+              `task ${outcome.task.id} (${outcome.task.implementer}) — ${outcome.task.operations.length} operation(s), ${failedPreviews.length} preview problem(s)`,
+              `summary: ${outcome.task.summary.slice(0, 600)}`,
+              outcome.task.questions.length ? `questions for the operator:\n- ${outcome.task.questions.join("\n- ")}` : "",
+              `preview:\n${outcome.task.preview
+                .map((p) => `${p.ok ? "OK " : "BAD"} ${p.op.action} ${p.op.path}${p.error ? ` (${p.error})` : ""}`)
+                .join("\n")}`,
+            ]
+              .filter(Boolean)
+              .join("\n\n"),
+          )
+        },
+      })
+      editor.add({
+        name: "show",
+        description: "Show the full task record by id (operations, preview diffs, questions, balance metadata)",
+        input: schema({ id: { type: "string" } }, ["id"]),
+        options: { namespace: "tandem", codemode: true },
+        execute: async ({ id }) => {
+          const task = await getTask(storage, String(id))
+          return task ? ok(JSON.stringify(task, null, 2)) : ok(`no task ${id}`)
+        },
+      })
+      editor.add({
+        name: "apply",
+        description: "Apply an operator-approved task's file operations to its workdir (each write passes the session permission rules; paths are guarded to the workdir)",
+        input: schema({ id: { type: "string" } }, ["id"]),
+        options: { namespace: "tandem", codemode: true },
+        execute: async ({ id }, context) => {
+          if (!config) return ok(`not configured: ${configError}`)
+          const state = await getState()
+          const task = await getTask(storage, String(id))
+          if (!task) return ok(`no task ${id}`)
+          if (task.status !== "implemented") return ok(`task ${id} is ${task.status}, not implemented`)
+          const assert = async (absPath: string) => {
+            await c.permission.assert({
+              sessionID: context.sessionID,
+              agent: context.agent,
+              source: { type: "tool", messageID: context.messageID, id: context.id },
+              action: "edit",
+              resources: [absPath],
+            })
+          }
+          const result = await applyOperations(task.workdir, task.operations, task.preview, assert)
+          await markTask(storage, state.tasks, String(id), result.failed ? "implemented" : "applied")
+          log(state, `apply ${String(id)}: ${result.applied.length} applied${result.failed ? `, stopped at ${result.failed.path} (${result.failed.error})` : ""}`)
+          await save(state)
+          if (!result.failed) {
+            notifyProposal(`task ${id} applied`, `${result.applied.length} file(s) changed in ${task.workdir}`)
+            try {
+              if (!state.sessionId) {
+                const created = await c.session.create({ title: "unsloth-tandem" })
+                state.sessionId = created?.id
+              }
+              if (state.sessionId) {
+                await c.session.synthetic({
+                  sessionID: state.sessionId,
+                  text: `unsloth-tandem: task ${id} applied — ${result.applied.length} file(s) in ${task.workdir}`,
+                })
+              }
+            } catch {
+              /* announcement is best-effort */
+            }
+          }
+          const parts = [`${result.applied.length} applied in ${task.workdir}: ${result.applied.join(", ") || "none"}`]
+          if (result.failed) parts.push(`STOPPED at ${result.failed.path}: ${result.failed.error}`)
+          return ok(parts.join("\n\n"))
+        },
+      })
+      editor.add({
+        name: "answer",
+        description: "Answer the implementer's questions for a task; answers join its working memory for a follow-up delegation",
+        input: schema({ id: { type: "string" }, text: { type: "string" } }, ["id", "text"]),
+        options: { namespace: "tandem", codemode: true },
+        execute: async ({ id, text }) => {
+          if (!config) return ok(`not configured: ${configError}`)
+          const state = await getState()
+          const task = await getTask(storage, String(id))
+          if (!task) return ok(`no task ${id}`)
+          task.answers.push({ ts: new Date().toISOString(), text: String(text) })
+          saveTask(storage, task)
+          state.thread.push({ role: "user", content: `Answer for ${id}: ${String(text)}`.slice(0, 1500) })
+          await save(state)
+          return ok(`answer recorded; re-delegate with follow-up instructions to continue.`)
+        },
+      })
+      editor.add({
+        name: "reject",
+        description: "Mark a task rejected (its operations stay recorded, nothing applied)",
+        input: schema({ id: { type: "string" }, reason: { type: "string" } }, ["id"]),
+        options: { namespace: "tandem", codemode: true },
+        execute: async ({ id, reason }) => {
+          if (!config) return ok(`not configured: ${configError}`)
+          const state = await getState()
+          const done = await markTask(storage, state.tasks, String(id), "rejected")
+          log(state, `rejected ${String(id)}${reason ? `: ${String(reason)}` : ""}`)
+          await save(state)
+          return ok(done ? `rejected ${id}` : `no task ${id}`)
         },
       })
       editor.add({
         name: "init",
-        description: "Initialise a new project context: set the brief (goal, systems, constraints) and clear steering. The planner and reviewer build their prompts from this",
+        description: "Initialise a new project context: set the brief (goal, systems, constraints) and clear steering",
         input: schema({
           goal: { type: "string" },
           systems: { type: "array", items: { type: "string" } },
@@ -299,13 +247,13 @@ export default Plugin.define({
           }
           state.steering = []
           log(state, `brief initialised: ${String(goal).slice(0, 80)}; steering cleared`)
-          await saveState(storage, state)
+          await save(state)
           return ok(`brief set; steering cleared. Invariants held: ${state.spec.invariants.length} (manage with tandem_spec).`)
         },
       })
       editor.add({
         name: "steer",
-        description: "Record an operator steering directive; the next planner call must honor it",
+        description: "Record an operator steering directive; it binds every future delegation",
         input: schema({ directive: { type: "string" } }, ["directive"]),
         options: { namespace: "tandem", codemode: true },
         execute: async ({ directive }) => {
@@ -314,13 +262,13 @@ export default Plugin.define({
           state.steering.push({ ts: new Date().toISOString(), directive: String(directive) })
           if (state.steering.length > 20) state.steering = state.steering.slice(-20)
           log(state, `steering: ${String(directive).slice(0, 80)}`)
-          await saveState(storage, state)
-          return ok(`steering recorded; it reaches the planner on the next pass.`)
+          await save(state)
+          return ok(`steering recorded; it binds the next delegation.`)
         },
       })
       editor.add({
         name: "feedback",
-        description: "Record operator feedback on an implemented feature; the next planner call sees it",
+        description: "Record operator feedback on an implemented feature; it binds every future delegation",
         input: schema({ feature: { type: "string" }, note: { type: "string" } }, ["feature", "note"]),
         options: { namespace: "tandem", codemode: true },
         execute: async ({ feature, note }) => {
@@ -329,13 +277,13 @@ export default Plugin.define({
           state.feedback.push({ ts: new Date().toISOString(), feature: String(feature), note: String(note) })
           if (state.feedback.length > 20) state.feedback = state.feedback.slice(-20)
           log(state, `feedback on ${String(feature).slice(0, 60)}`)
-          await saveState(storage, state)
-          return ok(`feedback recorded; it reaches the planner on the next pass.`)
+          await save(state)
+          return ok(`feedback recorded; it binds the next delegation.`)
         },
       })
       editor.add({
         name: "spec",
-        description: "Manage the project's binding invariants (development specification): every invariant reaches the planner and reviewer on the next pass",
+        description: "Manage the project's binding invariants: every invariant reaches the implementer on every delegation",
         input: schema({ add: { type: "array", items: { type: "string" } }, remove: { type: "array", items: { type: "string" } } }),
         options: { namespace: "tandem", codemode: true },
         execute: async ({ add, remove }) => {
@@ -356,18 +304,18 @@ export default Plugin.define({
             if (state.spec.invariants.length < before) dropped.push(String(item))
           }
           log(state, `spec: +${added.length} -${dropped.length} invariants (total ${state.spec.invariants.length})`)
-          await saveState(storage, state)
+          await save(state)
           return ok(JSON.stringify({ added, dropped, invariants: state.spec.invariants }, null, 2))
         },
       })
       editor.add({
         name: "status",
-        description: "Show the tandem state: active implementer model, per-model error stats, pending proposals, probe catalog size, recent log",
+        description: "Show the tandem state: brief, steering, invariants, tasks, active model, error stats, context usage, recent log",
         input: schema({}),
         options: { namespace: "tandem", codemode: true },
         execute: async () => {
           const state = await getState()
-          const pending = state.proposals.filter((p) => p.status === "proposed")
+          const tokens = state.usage.reduce((n, u) => n + u.prompt + u.completion, 0)
           return ok(
             JSON.stringify(
               {
@@ -377,14 +325,13 @@ export default Plugin.define({
                 steering: state.steering.slice(-5),
                 feedback: state.feedback.slice(-5),
                 invariants: state.spec.invariants,
-                probeCatalog: db ? { path: config?.reconDbPath, size: listPaths(db).length, error: dbError } : { error: dbError },
                 active: state.active,
                 rotation: state.rotation,
                 stats: state.stats,
-                pendingProposals: pending.map((p) => ({ id: p.id, target: p.target, title: p.title, requiresUi: p.requiresUi })),
+                tasks: state.tasks.slice(-10),
                 threadLength: state.thread.length,
-                operatorNotes: state.operatorNotes.slice(-5),
                 summary: (state.summary || "").slice(0, 200),
+                usageTokens: tokens,
                 recentLog: state.log.slice(-8),
               },
               null,
@@ -394,65 +341,20 @@ export default Plugin.define({
         },
       })
       editor.add({
-        name: "show",
-        description: "Show the full proposal by id",
-        input: schema({ id: { type: "string" } }, ["id"]),
-        options: { namespace: "tandem", codemode: true },
-        execute: async ({ id }) => {
-          const proposal = await getProposal(storage, String(id))
-          return proposal ? ok(JSON.stringify(proposal, null, 2)) : ok(`no proposal ${id}`)
-        },
-      })
-      editor.add({
-        name: "approve",
-        description: "Apply an approved proposal's API operations to the target Unsloth installation (guarded by a mutating-path allowlist); UI-only proposals are reported as manual",
-        input: schema({ id: { type: "string" } }, ["id"]),
-        options: { namespace: "tandem", codemode: true },
-        execute: async ({ id }) => {
-          void id
-          if (!config) return ok(`not configured: ${configError}`)
-          const state = await getState()
-          if (!db) return ok(`probe store unavailable: ${dbError}`)
-          return ok(await applyProposal(config, state, storage, String(id)))
-        },
-      })
-      editor.add({
-        name: "reject",
-        description: "Mark a proposal rejected",
-        input: schema({ id: { type: "string" }, reason: { type: "string" } }, ["id"]),
-        options: { namespace: "tandem", codemode: true },
-        execute: async ({ id, reason }) => {
-          if (!config) return ok(`not configured: ${configError}`)
-          const state = await getState()
-          return ok(await rejectProposal(state, storage, String(id), reason ? String(reason) : undefined))
-        },
-      })
-      editor.add({
         name: "compact",
-        description: "Force context compaction of the implementer thread now (the governor normally does this predictively; the inquiry loop ejects knowledge automatically on unsure/negative answers)",
+        description: "Force compaction of the implementer working memory now",
         input: schema({}),
         options: { namespace: "tandem", codemode: true },
         execute: async () => {
           if (!config) return ok(`not configured: ${configError}`)
           const state = await getState()
-          const acted = await forceCompact(config, state)
-          await saveState(storage, state)
+          const acted = await compactMemory(config, state)
+          await save(state)
           return ok(`compaction: ${acted}; thread now ${state.thread.length} messages`)
         },
       })
     })
 
-    const intervalMinutes = config?.schedule.enabled ? config.schedule.intervalMinutes : 0
-    let timer: ReturnType<typeof setInterval> | undefined
-    if (intervalMinutes > 0) {
-      timer = setInterval(() => {
-        void tick("schedule").catch(() => {})
-      }, Math.max(1, intervalMinutes) * 60_000)
-    }
-
-    return () => {
-      if (timer) clearInterval(timer)
-      db?.close()
-    }
+    return () => {}
   },
 })
