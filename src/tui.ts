@@ -329,6 +329,7 @@ function showPausedNotification(): void {
     "dunstify",
     [
       "-p", "engage",
+      "-t", "0",
       "-A", "default,Jump to the project workspace",
       "engage: project paused",
       `${projectName || "engage"} waits on tag ${PROJECT_TAG} — click to jump back`,
