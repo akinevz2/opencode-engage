@@ -1,15 +1,47 @@
 import { readFileSync, writeFileSync } from "node:fs"
 import { emitEvent } from "./events"
-import { ensureMonitor } from "./monitor"
+import { ensureMonitor, hc } from "./monitor"
+import { notifyProposal } from "./notify"
 import { log, type EngageState } from "./state"
 
-export function hc(args: string[]): string | null {
+interface SessionIdentity {
+  winid: string
+  title: string
+}
+
+function sessionIdentity(): SessionIdentity | null {
   try {
-    const { execFileSync } = require("node:child_process") as typeof import("node:child_process")
-    return execFileSync("herbstclient", args, { encoding: "utf8", timeout: 5000 }).trim()
+    const winid = readFileSync("/tmp/opencode/notifications/chat-winid", "utf8").trim()
+    if (!winid) return null
+    const title = hc(["attr", `clients.${winid}.title`])
+    if (!title) return null
+    return { winid, title }
   } catch {
     return null
   }
+}
+
+/**
+ * Pre-setup guard: when an opencode window holds focus whose title does not
+ * match the running session's chat window, a different session is on screen —
+ * announce that politely before the setup moves windows around.
+ */
+function checkSessionFocus(): string {
+  const identity = sessionIdentity()
+  const focused = hc(["attr", "clients.focus.winid"])
+  const focusedTitle = focused ? hc(["attr", `clients.${focused}.title`]) : null
+  if (!identity || !focusedTitle || !/^OC /.test(focusedTitle)) {
+    return "no opencode window focused; proceeding"
+  }
+  if (focused === identity.winid || focusedTitle === identity.title) {
+    return "focused opencode window matches the running session"
+  }
+  notifyProposal(
+    "engaging the workspace",
+    `Polite notice: the focused window belongs to "${focusedTitle.replace(/^OC \| /, "")}", not this session ("${identity.title.replace(/^OC \| /, "")}"). Workspace setup proceeds and moves this session's window beside the observer.`,
+  )
+  emitEvent("operator", "note", "system", `session mismatch: focused "${focusedTitle}" vs session "${identity.title}" — setup proceeded after notice`)
+  return `mismatch notified (focused "${focusedTitle}")`
 }
 
 export function sanitizeTag(name: string): string {
@@ -33,11 +65,16 @@ export function listTags(): string[] {
 }
 
 /** Finds the opencode chat client's winid: prefers the session's captured
- * chat window (notification machinery), falls back to the first "OC |" title. */
+ * chat window (notification machinery), falls back to the first "OC |" title.
+ * Scans every tag — the chat may live on a hidden one. */
 export function findOpencodeClient(): string | null {
-  const dump = hc(["dump"])
-  if (!dump) return null
-  const winids = dump.match(/0x[0-9a-f]+/g) ?? []
+  const winids = new Set<string>()
+  for (const name of listTags()) {
+    const dump = hc(["dump", name]) ?? ""
+    for (const match of dump.match(/0x[0-9a-f]+/g) ?? []) winids.add(match)
+  }
+  const viewedDump = hc(["dump"]) ?? ""
+  for (const match of viewedDump.match(/0x[0-9a-f]+/g) ?? []) winids.add(match)
   let preferred: string | null = null
   try {
     preferred = readFileSync("/tmp/opencode/notifications/chat-winid", "utf8").trim() || null
@@ -51,6 +88,22 @@ export function findOpencodeClient(): string | null {
   }
   if (preferred && ocClients.includes(preferred)) return preferred
   return ocClients[0] ?? null
+}
+
+/** OC-titled clients other than the running session's chat window. */
+function otherOpencodeClients(except: string | null): string[] {
+  const winids = new Set<string>()
+  for (const name of listTags()) {
+    const dump = hc(["dump", name]) ?? ""
+    for (const match of dump.match(/0x[0-9a-f]+/g) ?? []) winids.add(match)
+  }
+  const out: string[] = []
+  for (const winid of winids) {
+    if (winid === except) continue
+    const title = hc(["attr", `clients.${winid}.title`])
+    if (title && /^OC /.test(title)) out.push(winid)
+  }
+  return out
 }
 
 /**
@@ -79,6 +132,7 @@ export async function beginProject(name?: string): Promise<{
   merged: number
   detail: string
 }> {
+  const guard = checkSessionFocus()
   const opencode = findOpencodeClient()
   const merged = collapseTags()
   const base = hc(["attr", "tags.focus.name"]) ?? listTags()[0]
@@ -94,7 +148,15 @@ export async function beginProject(name?: string): Promise<{
   if (opencode) {
     hc(["bring", opencode]) // focus opencode last for continued input
   }
-  const detail = `fresh tag "${tag}" (merged ${merged} tag(s)); observer: ${monitor.detail}; opencode ${opencode ?? "?"} focused`
+  // stash other opencode-session windows that the setup pulled onto the tag
+  for (const winid of otherOpencodeClients(opencode)) {
+    const tag = hc(["attr", `clients.${winid}.tag`])
+    const viewed = hc(["attr", "tags.focus.name"])
+    if (tag && tag === viewed && winid !== monitor.winid) {
+      hc(["attr", `clients.${winid}.minimized`, "true"])
+    }
+  }
+  const detail = `${guard}; fresh tag "${tag}" (merged ${merged} tag(s)); observer: ${monitor.detail}; opencode ${opencode ?? "?"} focused`
   emitEvent("operator", "note", "system", detail)
   return { tag, opencode, merged, detail }
 }

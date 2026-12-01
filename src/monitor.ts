@@ -15,7 +15,7 @@ function repoDir(): string {
   return process.env.UNSLOTH_ENGAGE_REPO ?? `${homedir()}/development/system/unsloth-engage`
 }
 
-function hc(args: string[]): string | null {
+export function hc(args: string[]): string | null {
   try {
     const { execFileSync } = require("node:child_process") as typeof import("node:child_process")
     return execFileSync("herbstclient", args, { encoding: "utf8", timeout: 5000 }).trim()
