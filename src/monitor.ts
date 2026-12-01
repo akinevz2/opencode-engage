@@ -121,9 +121,18 @@ export async function ensureMonitor(projectArg?: string): Promise<MonitorResult>
   } catch {
     /* registration is best-effort */
   }
-  const detail = focusAndTile(winid)
-  emitEvent("operator", "note", "system", `monitor spawned ${winid}: ${detail}`)
-  return { spawned: true, winid, detail }
+  // deterministic placement: one load puts the observer in its own frame
+  // (right, 2/3) with every other visible client of the tag grouped left
+  // (1/3) — no bring/floating dance, no frame-focus races
+  const tag = hc(["attr", `clients.${winid}.tag`]) ?? ""
+  const tagDump = tag ? (hc(["dump", tag]) ?? "") : ""
+  const others = (tagDump.match(/0x[0-9a-f]+/g) ?? []).filter((w) => w !== winid)
+  const layout = others.length
+    ? `(split horizontal:0.3333:0 (clients horizontal:0 ${[...new Set(others)].join(" ")}) (clients horizontal:0 ${winid}))`
+    : `(clients horizontal:0 ${winid})`
+  hc(["load", tag, layout])
+  emitEvent("operator", "note", "system", `monitor spawned ${winid}: placed by load (others left, observer right)`)
+  return { spawned: true, winid, detail: "monitor spawned, placed by load: others left at 1/3, observer right at 2/3" }
 }
 
 /**
