@@ -77,6 +77,13 @@ bun run src/cli.ts status | compact
 bun run src/cli.ts init <goal> | steer <directive> | feedback <feature> <note> | spec add|remove <invariant>
 ```
 
+## Project tags
+
+Project workspace tags are named with a **2-word combination** (worst case 3,
+when the first two are too short) derived from the project summary — e.g. the
+summary "engage local delegation engine and monitor TUI" names the tag
+`engage-local`. Keep project names to two meaningful words where possible.
+
 ## Safety model
 
 Four independent layers: the implementer prompt forbids touching anything

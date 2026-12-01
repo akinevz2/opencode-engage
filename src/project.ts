@@ -44,12 +44,18 @@ function checkSessionFocus(): string {
   return `mismatch notified (focused "${focusedTitle}")`
 }
 
+/** Project tag names: a 2-word combination (worst case 3, when the first
+ * two are too short to be memorable) derived from the summary — short,
+ * dash-joined, lowercase. */
 export function sanitizeTag(name: string): string {
-  const cleaned = String(name ?? "")
+  const words = String(name ?? "")
     .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .slice(0, 24)
-    .replace(/^-+|-+$/g, "")
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length > 1)
+  if (words.length === 0) return "engage"
+  let picked = words.slice(0, 2)
+  if (picked.join("").length < 6 && words.length >= 3) picked = words.slice(0, 3)
+  const cleaned = picked.join("-").slice(0, 40).replace(/-+$/g, "")
   return cleaned || "engage"
 }
 

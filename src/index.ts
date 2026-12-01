@@ -481,15 +481,22 @@ export default Plugin.define({
         description: "Invoke the local delegation engine — e.g. /engage maximum resources",
         execute: async ({ sessionID, prompt, delivery }) => {
           const phrase = String(prompt.text ?? "").trim()
-          // Invoking engage implicitly begins a new project; when the phrase
-          // can be summarised for a project name, the fresh tag carries it.
-          const result = await beginProject(phrase || undefined)
-          const state = await getState()
-          await adoptPrompt(state, save, phrase)
-          await save(state)
+          // Invoking engage implicitly begins a new project — but only when
+          // none is running: an action phrase during a live project must NOT
+          // re-run the collapse/fresh dance (it strands the working tag).
+          const existing = await getState()
+          let note: string
+          if (!existing.project) {
+            const result = await beginProject(phrase || undefined)
+            await adoptPrompt(existing, save, phrase)
+            await save(existing)
+            note = `A fresh project tag "${result.tag}" is live with the observer tiled beside you (merged ${result.merged} previous tag(s)).`
+          } else {
+            note = `Project "${existing.project.name}" continues on tag "${existing.project.tag}" — no re-begin.`
+          }
           await c.session.prompt({
             sessionID,
-            text: `Engage phrase received: "${phrase}". A fresh project tag "${result.tag}" is live with the observer tiled beside you (merged ${result.merged} previous tag(s)). Interpret the phrase for the engage engine: "maximum resources" means use the full local model rotation aggressively (both hosts), keep context budget-balanced, and minimise any remote-model dependency. Parse the request portion and act on it with the engage tools, proposing a plan first when the task is non-trivial.`,
+            text: `Engage phrase received: "${phrase}". ${note} Interpret the phrase for the engage engine: "maximum resources" means use the full local model rotation aggressively (both hosts), keep context budget-balanced, and minimise any remote-model dependency. Parse the request portion and act on it with the engage tools, proposing a plan first when the task is non-trivial.`,
             delivery,
           })
         },

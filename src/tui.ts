@@ -21,7 +21,7 @@ interface EngageEvent {
 }
 
 const projectName = process.argv[2] ?? ""
-const PROJECT_TAG = (projectName || "engage").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 24) || "engage"
+const PROJECT_TAG = (projectName || "engage").toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 1).slice(0, 2).join("-").slice(0, 40) || "engage"
 const eventsFile = process.env.UNSLOTH_ENGAGE_EVENTS ?? join(homedir(), ".local/state/unsloth-engage/events.jsonl")
 const REPO = process.env.UNSLOTH_ENGAGE_REPO ?? `${homedir()}/development/system/unsloth-engage`
 const POLL_MS = 300
