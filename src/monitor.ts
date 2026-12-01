@@ -46,6 +46,32 @@ function pidAlive(pid: number): boolean {
   }
 }
 
+/** Focuses an EMPTY frame on the current tag, if one exists: walks the tiling
+ * tree, finds a leaf with no clients, and sets each ancestor split's
+ * selection along its path — after removing a frame the insertion point must
+ * be re-focused so new clients land in the right slot. */
+export function focusEmptyFrame(): boolean {
+  const walk = (path: string): string | null => {
+    const splitType = hc(["attr", `tags.focus.tiling.${path}.split_type`])
+    if (!splitType) {
+      const count = Number(hc(["attr", `tags.focus.tiling.${path}.client_count`]) ?? "-1")
+      return count === 0 ? path : null
+    }
+    for (let i = 0; i < 4; i++) {
+      const child = `${path}.${i}`
+      const exists = hc(["attr", `tags.focus.tiling.${child}.index`])
+      if (exists === null) break
+      const found = walk(child)
+      if (found) {
+        hc(["attr", `tags.focus.tiling.${path}.selection`, String(i)])
+        return found
+      }
+    }
+    return null
+  }
+  return walk("root") !== null
+}
+
 export interface MonitorResult {
   spawned: boolean
   winid?: string
@@ -108,6 +134,9 @@ export async function ensureMonitor(projectArg?: string): Promise<MonitorResult>
  */
 function focusAndTile(winid: string): string {
   hc(["bring", winid]) // focus + raise, floating layer
+  // after a frame removal the insertion point must be re-focused: move frame
+  // focus to an empty frame (if any) so the client tiles into the right slot
+  focusEmptyFrame()
   let detail = "focused (floating)"
   hc(["attr", `clients.${winid}.floating`, "false"])
   const floating = hc(["attr", `clients.${winid}.floating`])
