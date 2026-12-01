@@ -144,7 +144,7 @@ export async function beginProject(name?: string): Promise<{
     // to the currently viewed tag and focuses it.
     hc(["bring", opencode])
   }
-  const monitor = await ensureMonitor()
+  const monitor = await ensureMonitor(name)
   if (opencode) {
     hc(["bring", opencode]) // focus opencode last for continued input
   }

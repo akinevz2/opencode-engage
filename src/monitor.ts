@@ -7,12 +7,25 @@ import { emitEvent } from "./events"
 const STATE_DIR = () =>
   process.env.UNSLOTH_ENGAGE_STATE_DIR ?? `${homedir()}/.local/state/unsloth-engage`
 
-function monitorFile(): string {
-  return join(STATE_DIR(), "monitor.json")
+/** The running project's name, from the shared SQLite store (null when none). */
+export function projectName(): string | null {
+  try {
+    const { Database } = require("bun:sqlite") as typeof import("bun:sqlite")
+    const db = new Database(join(STATE_DIR(), "engage.db"), { readonly: true })
+    const row = db.query("SELECT value FROM kv WHERE key = 'state'").get() as
+      | { value: string }
+      | null
+    db.close()
+    if (!row) return null
+    const state = JSON.parse(row.value) as { project?: { name?: string } | null }
+    return state.project?.name ?? null
+  } catch {
+    return null
+  }
 }
 
-function repoDir(): string {
-  return process.env.UNSLOTH_ENGAGE_REPO ?? `${homedir()}/development/system/unsloth-engage`
+function monitorFile(): string {
+  return join(STATE_DIR(), "monitor.json")
 }
 
 export function hc(args: string[]): string | null {
@@ -44,8 +57,9 @@ export interface MonitorResult {
  * view, tiled side by side with the opencode client. Spawns it bound to the
  * current view when absent; focuses and re-tiles an existing one.
  */
-export async function ensureMonitor(): Promise<MonitorResult> {
+export async function ensureMonitor(projectArg?: string): Promise<MonitorResult> {
   if (!process.env.DISPLAY) return { spawned: false, detail: "no DISPLAY; cannot spawn a monitor window" }
+  const project = projectArg ?? projectName() ?? ""
 
   if (existsSync(monitorFile())) {
     try {
@@ -65,17 +79,19 @@ export async function ensureMonitor(): Promise<MonitorResult> {
   }
 
   const child = nodeSpawn(
-    "launch_alacritty",
-    ["--urgent", "--bind", "-d", repoDir(), "bun run src/tui.ts"],
+    "herbstclient",
+    ["spawn", "alacritty", "-e", "opencode-engage-tui", ...(project ? [project] : [])],
     { detached: true, stdio: "ignore" },
   )
+  void child
   await new Promise((resolve) => setTimeout(resolve, 1300))
   const winid = hc(["attr", "clients.focus.winid"])
   if (!winid) {
     return { spawned: true, detail: "spawned, but no focused window detected (WM absent?)" }
   }
+  const spawnedPid = Number(hc(["attr", `clients.${winid}.pid`]) ?? child.pid) || child.pid
   try {
-    writeFileSync(monitorFile(), JSON.stringify({ pid: child.pid, winid, ts: new Date().toISOString() }))
+    writeFileSync(monitorFile(), JSON.stringify({ pid: spawnedPid, winid, ts: new Date().toISOString() }))
   } catch {
     /* registration is best-effort */
   }

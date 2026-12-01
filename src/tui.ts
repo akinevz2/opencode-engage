@@ -20,9 +20,12 @@ interface EngageEvent {
   text: string
 }
 
+const projectName = process.argv[2] ?? ""
+const PROJECT_TAG = (projectName || "engage").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 24) || "engage"
 const eventsFile = process.env.UNSLOTH_ENGAGE_EVENTS ?? join(homedir(), ".local/state/unsloth-engage/events.jsonl")
 const REPO = process.env.UNSLOTH_ENGAGE_REPO ?? `${homedir()}/development/system/unsloth-engage`
 const POLL_MS = 300
+const FOCUS_POLL_MS = 800
 
 // ---- ANSI helpers ----
 const ALT = "\x1b[?1049h\x1b[?25l"
@@ -183,7 +186,76 @@ function emitOperatorLocally(text: string): void {
 
 // ---- main loop ----
 process.stdout.write(ALT)
+// the hlwm client title mirrors the running command: keep it identifiable
+process.stdout.write(`\x1b]0;opencode-engage-tui ${projectName || "engage"}\x07`)
 let running = true
+
+// ---- workspace presence watcher ----
+// when the view leaves the project tag, show a notification whose callback
+// jumps focus back to the project's companion terminal; dismiss on return.
+let notifFile: string | null = null
+let lastFocusTag = PROJECT_TAG
+
+function jumpBack(): void {
+  try {
+    spawn("bash", ["-c", `herbstclient use ${PROJECT_TAG}; herbstclient jumpto $(herbstclient attr tags.by-name.${PROJECT_TAG}.focus.winid 2>/dev/null)`], { detached: true, stdio: "ignore" }).unref()
+  } catch {
+    /* best-effort */
+  }
+}
+
+function showPausedNotification(): void {
+  notifFile = join("/tmp", `engage-jump-${process.pid}.out`)
+  try {
+    require("node:fs").rmSync(notifFile, { force: true })
+  } catch { /* fresh */ }
+  const child = spawn(
+    "dunstify",
+    [
+      "-p", "engage",
+      "-A", "default,Jump to the project workspace",
+      "engage: project paused",
+      `${projectName || "engage"} waits on tag ${PROJECT_TAG} — click to jump back`,
+    ],
+    { detached: true, stdio: ["ignore", require("node:fs").openSync(notifFile, "w"), "ignore"] },
+  )
+  child.unref()
+}
+
+function dismissPausedNotification(): void {
+  try {
+    spawn("dunstctl", ["close-all"], { detached: true, stdio: "ignore" }).unref()
+  } catch { /* best-effort */ }
+}
+
+function pollNotifAction(): void {
+  if (!notifFile) return
+  try {
+    const content = require("node:fs").readFileSync(notifFile, "utf8").trim()
+    if (content.includes("default")) {
+      notifFile = null
+      jumpBack()
+    }
+  } catch { /* no action yet */ }
+}
+
+function watchFocus(): void {
+  let tag = ""
+  try {
+    const { execFileSync } = require("node:child_process") as typeof import("node:child_process")
+    tag = execFileSync("herbstclient", ["attr", "tags.focus.name"], { encoding: "utf8", timeout: 3000 }).trim()
+  } catch {
+    return
+  }
+  if (tag === lastFocusTag) return
+  lastFocusTag = tag
+  if (tag !== PROJECT_TAG && notifFile === null) {
+    showPausedNotification()
+  } else if (tag === PROJECT_TAG) {
+    if (notifFile !== null) dismissPausedNotification()
+    notifFile = null
+  }
+}
 
 function shutdown(): void {
   running = false
@@ -221,6 +293,8 @@ let ticker: ReturnType<typeof setInterval> | undefined
 try {
   ticker = setInterval(() => {
     if (!running) return
+    pollNotifAction()
+    watchFocus()
     const events = pollEvents()
     if (events.length > 0) {
       for (const ev of events) pushEvent(ev)
