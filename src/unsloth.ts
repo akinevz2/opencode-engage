@@ -14,6 +14,19 @@ function headers(key: string): Record<string, string> {
   return { Authorization: `Bearer ${key}`, "Content-Type": "application/json" }
 }
 
+export interface UsageRecord {
+  model: string
+  prompt: number
+  completion: number
+  ms: number
+}
+
+let usageSink: ((usage: UsageRecord) => void) | null = null
+
+export function setUsageSink(sink: ((usage: UsageRecord) => void) | null): void {
+  usageSink = sink
+}
+
 export async function chat(
   endpoint: Endpoint,
   model: string,
@@ -21,6 +34,7 @@ export async function chat(
   maxTokens: number,
   temperature = 0.2,
 ): Promise<string> {
+  const started = Date.now()
   const res = await fetch(`${endpoint.base}/v1/chat/completions`, {
     method: "POST",
     headers: headers(endpoint.key),
@@ -30,9 +44,16 @@ export async function chat(
   if (!res.ok) throw new Error(`HTTP ${res.status}`)
   const body = (await res.json()) as {
     choices?: { message?: { content?: string | null } }[]
+    usage?: { prompt_tokens?: number; completion_tokens?: number }
   }
   const content = body.choices?.[0]?.message?.content
   if (!content || !content.trim()) throw new Error("empty reply")
+  usageSink?.({
+    model,
+    prompt: body.usage?.prompt_tokens ?? 0,
+    completion: body.usage?.completion_tokens ?? 0,
+    ms: Date.now() - started,
+  })
   return content
 }
 

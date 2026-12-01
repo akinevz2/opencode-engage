@@ -14,6 +14,7 @@ export interface TandemOptions {
   maxPendingProposals?: number
   stateThreadLimit?: number
   reconDbPath?: string
+  contextStrategy?: "frontload" | "budget"
 }
 
 export interface Endpoint {
@@ -33,6 +34,7 @@ export interface TandemConfig {
   maxPendingProposals: number
   stateThreadLimit: number
   reconDbPath: string
+  contextStrategy: "frontload" | "budget"
 }
 
 export const DEFAULTS = {
@@ -50,6 +52,7 @@ export const DEFAULTS = {
   intervalMinutes: 120,
   maxPendingProposals: 3,
   stateThreadLimit: 12,
+  contextStrategy: "budget" as const,
 }
 
 function readTokenFile(path?: string): string {
@@ -92,5 +95,6 @@ export function resolveConfig(options: TandemOptions = {}): TandemConfig {
     stateThreadLimit: options.stateThreadLimit ?? DEFAULTS.stateThreadLimit,
     reconDbPath:
       options.reconDbPath ?? `${homedir()}/.local/state/unsloth-tandem/recon.db`,
+    contextStrategy: options.contextStrategy ?? DEFAULTS.contextStrategy,
   }
 }

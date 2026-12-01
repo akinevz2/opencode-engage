@@ -1,15 +1,16 @@
+import { budgetFor, estimateTokens, isBigTurn, needsCompaction, type Plan } from "./governor"
 import type { TandemConfig, Endpoint } from "./config"
 import { chatJson, countTokens, modelWindow, warmup } from "./unsloth"
-import { IMPLEMENTER_SYSTEM, OPERATOR_NOTE_SYSTEM, PLANNER_SYSTEM, REVIEWER_SYSTEM, SUMMARIZER_SYSTEM, type ImplementerOutput, type ReviewOutput } from "./prompts"
+import { OPERATOR_NOTE_SYSTEM, PLANNER_SYSTEM, REVIEWER_SYSTEM, SUMMARIZER_SYSTEM, type ImplementerOutput, type ReviewOutput } from "./prompts"
 import { buildPlannerContext, buildReviewerInvariants } from "./spec"
-import { budgetFor, estimateTokens, isBigTurn, needsCompaction, type Plan } from "./governor"
 import { emptyStat, nextModel, record, shouldRotate } from "./rotation"
 import { log, saveProposal, type Proposal, type ProposalMeta, type TandemState } from "./state"
 import type { JsonStorage } from "./state"
 import { reconRound, compactObservations, normalizeTarget, type ReconBundle } from "./recon"
 import { inquire, type InquiryResult } from "./inquiry"
-import { chat } from "./unsloth"
+import { chat, setUsageSink, type UsageRecord } from "./unsloth"
 import type { ReconDb } from "./recondb"
+import { buildImplementerMessages, type ContextStrategy } from "./context"
 
 export type StepOutcome =
   | { kind: "proposal"; proposal: Proposal; notes: string[] }
@@ -44,15 +45,7 @@ async function operatorRationale(
   }
 }
 
-function threadMessages(state: TandemState, implementerSystem: string): { role: "system" | "user" | "assistant"; content: string }[] {
-  const sys = {
-    role: "system" as const,
-    content: state.summary
-      ? `${implementerSystem}\n\nSummary of earlier work on this node:\n${state.summary}`
-      : implementerSystem,
-  }
-  return [sys, ...state.thread]
-}
+const THREAD_SLICE = 1500
 
 function summarizeInquiries(inquiries: InquiryResult[]): string {
   return inquiries
@@ -108,18 +101,19 @@ async function implementOnce(
   state: TandemState,
   plan: Plan,
   bundles: ReconBundle[],
-): Promise<{ implementation: ImplementerOutput | null; error: string | null }> {
+  strategy: ContextStrategy = "frontload",
+): Promise<{ implementation: ImplementerOutput | null; error: string | null; payloadBytes?: number; meta?: import("./context").PayloadMeta }> {
   const model = state.active
   warmup(config, model)
   try {
-    const payload = { plan, observations: compactObservations(bundles) }
+    const { messages, meta } = await buildImplementerMessages(config, state, plan, bundles, { strategy })
     const implementation = await chatJson<ImplementerOutput>(
       config.minifridge,
       model,
-      [...threadMessages(state, IMPLEMENTER_SYSTEM), { role: "user", content: JSON.stringify(payload) }],
+      [...messages.slice(0, -1), { role: "user", content: messages[messages.length - 1].content }],
       10240,
     )
-    return { implementation, error: null }
+    return { implementation, error: null, payloadBytes: messages.reduce((n, m) => n + m.content.length, 0), meta }
   } catch (e) {
     return { implementation: null, error: (e as Error).message }
   }
@@ -131,7 +125,29 @@ export async function runStep(
   storage: JsonStorage,
   db: ReconDb | null,
   operator?: (text: string) => Promise<void>,
+  strategyOverride?: ContextStrategy,
   now = Date.now(),
+): Promise<StepOutcome> {
+  const strategy = strategyOverride ?? config.contextStrategy ?? "frontload"
+  setUsageSink((usage: UsageRecord) => {
+    state.usage.push(usage)
+    if (state.usage.length > 50) state.usage = state.usage.slice(-50)
+  })
+  try {
+    return await runStepInner(config, state, storage, db, operator, strategy, now)
+  } finally {
+    setUsageSink(null)
+  }
+}
+
+async function runStepInner(
+  config: TandemConfig,
+  state: TandemState,
+  storage: JsonStorage,
+  db: ReconDb | null,
+  operator: ((text: string) => Promise<void>) | undefined,
+  strategy: ContextStrategy,
+  now: number,
 ): Promise<StepOutcome> {
   const notes: string[] = []
   const note = async (endpoint: Endpoint, model: string, contextText: string): Promise<void> => {
@@ -224,7 +240,7 @@ export async function runStep(
 
   // ---- Govern (predictive compaction) then Implement ----
   const governInfo = await govern(config, state, plan)
-  let { implementation, error: implError } = await implementOnce(config, state, plan, bundles)
+  let { implementation, error: implError } = await implementOnce(config, state, plan, bundles, strategy)
   if (implementation && !implementation.operations?.length && !implementation.inquiries?.length && !implementation.explanation) {
     // Contract violation: neither operations, inquiries, nor an explanation.
     implementation = null
@@ -241,7 +257,7 @@ export async function runStep(
     if (implementerInquiries.some((i) => i.answer !== "observed")) {
       // Fresh observations are in the bundles; previous knowledge was ejected
       // by the inquiry handler. Re-implement once against the new ground truth.
-      const retry = await implementOnce(config, state, plan, bundles)
+      const retry = await implementOnce(config, state, plan, bundles, strategy)
       if (retry.implementation) {
         implementation = retry.implementation
         implError = null
@@ -291,7 +307,7 @@ export async function runStep(
       ).catch(() => null)
       if (fresh && fresh.observations.length > 0) {
         bundles.push(fresh)
-        const retry = await implementOnce(config, state, plan, bundles)
+        const retry = await implementOnce(config, state, plan, bundles, strategy)
         if (retry.implementation) {
           implementation = retry.implementation
           implError = null
@@ -347,11 +363,11 @@ export async function runStep(
     if (state.proposals.length > 20) state.proposals = state.proposals.slice(-20)
     state.thread.push({
       role: "user",
-      content: JSON.stringify({ title: plan.title, steps: plan.steps }).slice(0, 4000),
+      content: JSON.stringify({ title: plan.title, steps: plan.steps }).slice(0, THREAD_SLICE),
     })
     state.thread.push({
       role: "assistant",
-      content: String(implementation.explanation ?? "").slice(0, 4000),
+      content: String(implementation.explanation ?? "").slice(0, THREAD_SLICE),
     })
     await saveProposal(storage, proposal)
     log(state, `proposal ${id} by ${model} [ctx:${governInfo.ctx} used:${governInfo.used}/${governInfo.budget} acted:${governInfo.acted} recon:${observationCount}]`)

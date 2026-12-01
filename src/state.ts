@@ -1,5 +1,6 @@
 import type { Plan } from "./governor"
 import type { ImplementerOutput, ReviewOutput } from "./prompts"
+import type { UsageRecord } from "./unsloth"
 
 export type ProposalStatus = "proposed" | "approved" | "executed" | "rejected"
 
@@ -30,6 +31,7 @@ export interface TandemState {
   summary: string
   log: string[]
   operatorNotes: string[]
+  usage: UsageRecord[]
   brief: { goal: string; systems: string[]; constraints: string[] } | null
   steering: { ts: string; directive: string }[]
   feedback: { ts: string; feature: string; note: string }[]
@@ -49,7 +51,7 @@ export const LOCK_KEY = "lock"
 export function emptyState(): TandemState {
   return {
     rotation: [], active: "", stats: {}, proposals: [], thread: [], summary: "", log: [],
-    operatorNotes: [], brief: null, steering: [], feedback: [], spec: { invariants: [] },
+    operatorNotes: [], brief: null, steering: [], feedback: [], spec: { invariants: [] }, usage: [],
   }
 }
 
@@ -107,5 +109,6 @@ export function normalize(state: TandemState, rotation: string[], threadLimit: n
   if (!Array.isArray(state.steering)) state.steering = []
   if (!Array.isArray(state.feedback)) state.feedback = []
   if (!state.spec || !Array.isArray(state.spec.invariants)) state.spec = { invariants: [] }
+  if (!Array.isArray(state.usage)) state.usage = []
   return state
 }
