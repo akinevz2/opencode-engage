@@ -1,4 +1,4 @@
-import type { TandemConfig } from "./config"
+import type { EngageConfig } from "./config"
 import { chat, chatJson, setUsageSink, type UsageRecord } from "./unsloth"
 import { IMPLEMENTER_SYSTEM, SUMMARIZER_SYSTEM, type ImplementerOutput } from "./prompts"
 import { buildTaskMessages, type ContextStrategy } from "./context"
@@ -6,7 +6,7 @@ import { gatherSources } from "./workspace"
 import { previewOperations } from "./patcher"
 import type { TaskRecord } from "./operations"
 import { saveTask, type TaskMeta } from "./tasks"
-import { log, type TandemState } from "./state"
+import { log, type EngageState } from "./state"
 import type { JsonStorage } from "./state"
 
 export interface DelegateInput {
@@ -27,8 +27,8 @@ const THREAD_SLICE = 1500
  * injection). Produces a previewed, unapplied task for operator review.
  */
 export async function runDelegate(
-  config: TandemConfig,
-  state: TandemState,
+  config: EngageConfig,
+  state: EngageState,
   storage: JsonStorage,
   input: DelegateInput,
   strategyOverride?: ContextStrategy,
@@ -108,7 +108,7 @@ export async function runDelegate(
   }
 }
 
-export function operatorContext(state: TandemState): string {
+export function operatorContext(state: EngageState): string {
   const parts: string[] = []
   if (state.spec.invariants.length > 0) {
     parts.push(`Binding invariants:\n${state.spec.invariants.map((i, n) => `${n + 1}. ${i}`).join("\n")}`)
@@ -124,8 +124,8 @@ export function operatorContext(state: TandemState): string {
 
 /** Compaction of the implementer working memory (kept from the governor). */
 export async function compactMemory(
-  config: TandemConfig,
-  state: TandemState,
+  config: EngageConfig,
+  state: EngageState,
 ): Promise<string> {
   if (!state.thread.length && !state.summary) return "nothing to compact"
   try {

@@ -1,7 +1,7 @@
 import type { UsageRecord } from "./unsloth"
 import type { TaskMeta } from "./tasks"
 
-export interface TandemState {
+export interface EngageState {
   rotation: string[]
   active: string
   stats: Record<string, { recent: number[]; fails: number; oks: number }>
@@ -26,29 +26,29 @@ export interface JsonStorage {
 export const STATE_KEY = "state"
 export const LOCK_KEY = "lock"
 
-export function emptyState(): TandemState {
+export function emptyState(): EngageState {
   return {
     rotation: [], active: "", stats: {}, tasks: [], thread: [], summary: "", log: [],
     operatorNotes: [], usage: [], brief: null, steering: [], feedback: [], spec: { invariants: [] },
   }
 }
 
-export async function loadState(storage: JsonStorage): Promise<TandemState> {
+export async function loadState(storage: JsonStorage): Promise<EngageState> {
   const raw = await storage.get(STATE_KEY)
-  return raw && typeof raw === "object" ? (raw as TandemState) : emptyState()
+  return raw && typeof raw === "object" ? (raw as EngageState) : emptyState()
 }
 
-export async function saveState(storage: JsonStorage, state: TandemState): Promise<void> {
+export async function saveState(storage: JsonStorage, state: EngageState): Promise<void> {
   await storage.set(STATE_KEY, state)
 }
 
-export function log(state: TandemState, line: string): void {
+export function log(state: EngageState, line: string): void {
   state.log.push(`${new Date().toISOString()} ${line}`)
   if (state.log.length > 50) state.log = state.log.slice(-50)
 }
 
 /** Fresh state merged with the config's rotation (recovers from option changes). */
-export function normalize(state: TandemState, rotation: string[], threadLimit: number): TandemState {
+export function normalize(state: EngageState, rotation: string[], threadLimit: number): EngageState {
   if (!Array.isArray(state.rotation) || state.rotation.length === 0) state.rotation = rotation
   if (!rotation.includes(state.active)) state.active = rotation[0]
   if (!Array.isArray(state.thread)) state.thread = []

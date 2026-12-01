@@ -1,5 +1,5 @@
 import { Plugin } from "@opencode/plugin"
-import { resolveConfig, type TandemConfig, type TandemOptions } from "./config"
+import { resolveConfig, type EngageConfig, type EngageOptions } from "./config"
 import { runDelegate, compactMemory } from "./delegate"
 import { applyOperations } from "./patcher"
 import { resolveSafe } from "./patcher"
@@ -12,10 +12,10 @@ import {
   type ReconDb,
 } from "./recondb"
 import { getTask, markTask, saveTask } from "./tasks"
-import { loadState, log, normalize, saveState, type TandemState } from "./state"
+import { loadState, log, normalize, saveState, type EngageState } from "./state"
 
 /** Narrow view of the plugin context we rely on. */
-interface TandemCtx {
+interface EngageCtx {
   location: { directory: string }
   storage: {
     get(key: string): Promise<unknown>
@@ -25,6 +25,10 @@ interface TandemCtx {
   session: {
     create(input?: { title?: string }): Promise<{ id?: string }>
     synthetic(input: { sessionID: string; text: string }): Promise<unknown>
+    prompt(input: { sessionID: string; text: string; delivery?: "steer" | "queue" }): Promise<unknown>
+  }
+  command: {
+    transform(callback: (editor: CommandEditor) => void): Promise<unknown>
   }
   permission: {
     assert(input: {
@@ -40,6 +44,14 @@ interface TandemCtx {
     transform(callback: (editor: ToolEditor) => void): Promise<unknown>
   }
   app?: { version?: string }
+}
+
+interface CommandEditor {
+  add(definition: {
+    name: string
+    description?: string
+    execute(input: { sessionID: string; prompt: { text: string }; delivery: "steer" | "queue" }): Promise<void>
+  }): void
 }
 
 interface ToolEditor {
@@ -69,21 +81,21 @@ function ok(content: string) {
 }
 
 export default Plugin.define({
-  id: "unsloth-tandem",
+  id: "unsloth-engage",
   async setup(ctx) {
-    const c = ctx as unknown as TandemCtx
-    let config: TandemConfig | null = null
+    const c = ctx as unknown as EngageCtx
+    let config: EngageConfig | null = null
     let configError: string | null = null
     let db: ReconDb | null = null
     let dbError: string | null = null
     try {
-      config = resolveConfig((c as unknown as { options?: TandemOptions }).options ?? {})
+      config = resolveConfig((c as unknown as { options?: EngageOptions }).options ?? {})
     } catch (e) {
       configError = (e as Error).message
     }
     if (config) {
       try {
-        db = openReconDb(config.reconDbPath)
+        db = openReconDb(config.engageDbPath)
         seedIfEmpty(db)
         await migrateLegacy(c.storage, jsonStorage(db)).catch(() => {})
       } catch (e) {
@@ -93,26 +105,26 @@ export default Plugin.define({
     }
 
     const storage = db ? jsonStorage(db) : c.storage
-    const getState = async (): Promise<TandemState> => {
+    const getState = async (): Promise<EngageState> => {
       const state = await loadState(storage)
       return config ? normalize(state, config.rotation, config.stateThreadLimit) : state
     }
-    const save = (state: TandemState) => saveState(storage, state)
+    const save = (state: EngageState) => saveState(storage, state)
 
     await c.tool.transform((editor) => {
       editor.namespace({
-        name: "tandem",
+        name: "engage",
         description: "Local-compute development delegation: the main session plans and reviews, local models implement file changes with budget-balanced context (relevance-ranked workspace recon, gated injection, predictive compaction). Propose -> review -> approve -> apply.",
       })
       editor.add({
         name: "delegate",
-        description: "Delegate one implementation task to the local implementer model. Workspace files are recon'd, relevance-ranked and budget-gated into its context; the model returns previewed file operations (never applied directly). Review with tandem_show, then apply with the operator's approval.",
+        description: "Delegate one implementation task to the local implementer model. Workspace files are recon'd, relevance-ranked and budget-gated into its context; the model returns previewed file operations (never applied directly). Review with engage_show, then apply with the operator's approval.",
         input: schema({
           task: { type: "string" },
           workdir: { type: "string" },
           files: { type: "array", items: { type: "string" } },
         }, ["task"]),
-        options: { namespace: "tandem", codemode: true },
+        options: { namespace: "engage", codemode: true },
         execute: async ({ task, workdir, files }) => {
           if (!config) return ok(`not configured: ${configError}`)
           if (!db) return ok(`store unavailable: ${dbError}`)
@@ -145,7 +157,7 @@ export default Plugin.define({
         name: "show",
         description: "Show the full task record by id (operations, preview diffs, questions, balance metadata)",
         input: schema({ id: { type: "string" } }, ["id"]),
-        options: { namespace: "tandem", codemode: true },
+        options: { namespace: "engage", codemode: true },
         execute: async ({ id }) => {
           const task = await getTask(storage, String(id))
           return task ? ok(JSON.stringify(task, null, 2)) : ok(`no task ${id}`)
@@ -155,7 +167,7 @@ export default Plugin.define({
         name: "apply",
         description: "Apply an operator-approved task's file operations to its workdir (each write passes the session permission rules; paths are guarded to the workdir)",
         input: schema({ id: { type: "string" } }, ["id"]),
-        options: { namespace: "tandem", codemode: true },
+        options: { namespace: "engage", codemode: true },
         execute: async ({ id }, context) => {
           if (!config) return ok(`not configured: ${configError}`)
           const state = await getState()
@@ -179,13 +191,13 @@ export default Plugin.define({
             notifyProposal(`task ${id} applied`, `${result.applied.length} file(s) changed in ${task.workdir}`)
             try {
               if (!state.sessionId) {
-                const created = await c.session.create({ title: "unsloth-tandem" })
+                const created = await c.session.create({ title: "unsloth-engage" })
                 state.sessionId = created?.id
               }
               if (state.sessionId) {
                 await c.session.synthetic({
                   sessionID: state.sessionId,
-                  text: `unsloth-tandem: task ${id} applied — ${result.applied.length} file(s) in ${task.workdir}`,
+                  text: `unsloth-engage: task ${id} applied — ${result.applied.length} file(s) in ${task.workdir}`,
                 })
               }
             } catch {
@@ -201,7 +213,7 @@ export default Plugin.define({
         name: "answer",
         description: "Answer the implementer's questions for a task; answers join its working memory for a follow-up delegation",
         input: schema({ id: { type: "string" }, text: { type: "string" } }, ["id", "text"]),
-        options: { namespace: "tandem", codemode: true },
+        options: { namespace: "engage", codemode: true },
         execute: async ({ id, text }) => {
           if (!config) return ok(`not configured: ${configError}`)
           const state = await getState()
@@ -218,7 +230,7 @@ export default Plugin.define({
         name: "reject",
         description: "Mark a task rejected (its operations stay recorded, nothing applied)",
         input: schema({ id: { type: "string" }, reason: { type: "string" } }, ["id"]),
-        options: { namespace: "tandem", codemode: true },
+        options: { namespace: "engage", codemode: true },
         execute: async ({ id, reason }) => {
           if (!config) return ok(`not configured: ${configError}`)
           const state = await getState()
@@ -236,7 +248,7 @@ export default Plugin.define({
           systems: { type: "array", items: { type: "string" } },
           constraints: { type: "array", items: { type: "string" } },
         }, ["goal"]),
-        options: { namespace: "tandem", codemode: true },
+        options: { namespace: "engage", codemode: true },
         execute: async ({ goal, systems, constraints }) => {
           if (!config) return ok(`not configured: ${configError}`)
           const state = await getState()
@@ -248,14 +260,14 @@ export default Plugin.define({
           state.steering = []
           log(state, `brief initialised: ${String(goal).slice(0, 80)}; steering cleared`)
           await save(state)
-          return ok(`brief set; steering cleared. Invariants held: ${state.spec.invariants.length} (manage with tandem_spec).`)
+          return ok(`brief set; steering cleared. Invariants held: ${state.spec.invariants.length} (manage with engage_spec).`)
         },
       })
       editor.add({
         name: "steer",
         description: "Record an operator steering directive; it binds every future delegation",
         input: schema({ directive: { type: "string" } }, ["directive"]),
-        options: { namespace: "tandem", codemode: true },
+        options: { namespace: "engage", codemode: true },
         execute: async ({ directive }) => {
           if (!config) return ok(`not configured: ${configError}`)
           const state = await getState()
@@ -270,7 +282,7 @@ export default Plugin.define({
         name: "feedback",
         description: "Record operator feedback on an implemented feature; it binds every future delegation",
         input: schema({ feature: { type: "string" }, note: { type: "string" } }, ["feature", "note"]),
-        options: { namespace: "tandem", codemode: true },
+        options: { namespace: "engage", codemode: true },
         execute: async ({ feature, note }) => {
           if (!config) return ok(`not configured: ${configError}`)
           const state = await getState()
@@ -285,7 +297,7 @@ export default Plugin.define({
         name: "spec",
         description: "Manage the project's binding invariants: every invariant reaches the implementer on every delegation",
         input: schema({ add: { type: "array", items: { type: "string" } }, remove: { type: "array", items: { type: "string" } } }),
-        options: { namespace: "tandem", codemode: true },
+        options: { namespace: "engage", codemode: true },
         execute: async ({ add, remove }) => {
           if (!config) return ok(`not configured: ${configError}`)
           const state = await getState()
@@ -310,9 +322,9 @@ export default Plugin.define({
       })
       editor.add({
         name: "status",
-        description: "Show the tandem state: brief, steering, invariants, tasks, active model, error stats, context usage, recent log",
+        description: "Show the engage state: brief, steering, invariants, tasks, active model, error stats, context usage, recent log",
         input: schema({}),
-        options: { namespace: "tandem", codemode: true },
+        options: { namespace: "engage", codemode: true },
         execute: async () => {
           const state = await getState()
           const tokens = state.usage.reduce((n, u) => n + u.prompt + u.completion, 0)
@@ -344,13 +356,27 @@ export default Plugin.define({
         name: "compact",
         description: "Force compaction of the implementer working memory now",
         input: schema({}),
-        options: { namespace: "tandem", codemode: true },
+        options: { namespace: "engage", codemode: true },
         execute: async () => {
           if (!config) return ok(`not configured: ${configError}`)
           const state = await getState()
           const acted = await compactMemory(config, state)
           await save(state)
           return ok(`compaction: ${acted}; thread now ${state.thread.length} messages`)
+        },
+      })
+    })
+
+    await c.command.transform((editor) => {
+      editor.add({
+        name: "engage",
+        description: "Invoke the local delegation engine — e.g. /engage maximum resources",
+        execute: async ({ sessionID, prompt, delivery }) => {
+          await c.session.prompt({
+            sessionID,
+            text: `Engage phrase received: "${prompt.text}". Interpret it for the engage delegation engine: "maximum resources" means use the full local model rotation aggressively (both hosts), keep context budget-balanced, and minimise any remote-model dependency. Parse the request portion and act on it with the engage tools, proposing a plan first when the task is non-trivial.`,
+            delivery,
+          })
         },
       })
     })

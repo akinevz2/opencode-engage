@@ -1,9 +1,9 @@
 #!/usr/bin/env bun
 /**
- * Standalone CLI for the unsloth tandem delegation engine.
+ * Standalone CLI for the unsloth engage delegation engine.
  *
  * Runs outside OpenCode against the same SQLite store the plugin uses
- * (~/.local/state/unsloth-tandem/recon.db), so manual invocation and
+ * (~/.local/state/unsloth-engage/recon.db), so manual invocation and
  * introspection need no live session:
  *
  *   bun run src/cli.ts delegate [--workdir <dir>] [--files a,b] <task words...>
@@ -11,7 +11,7 @@
  *   bun run src/cli.ts status | compact
  *   bun run src/cli.ts init <goal> | steer <directive> | feedback <feature> <note> | spec add|remove <invariant>
  */
-import { resolveConfig, type TandemOptions } from "./config"
+import { resolveConfig, type EngageOptions } from "./config"
 import { openReconDb, seedIfEmpty, jsonStorage, type ReconDb } from "./recondb"
 import { loadState, log, normalize, saveState } from "./state"
 import { runDelegate, compactMemory } from "./delegate"
@@ -35,8 +35,8 @@ function usage(): string {
 
 async function main(): Promise<number> {
   const [verb, ...args] = process.argv.slice(2)
-  const options: TandemOptions = process.env.UNSLOTH_TANDEM_OPTIONS
-    ? JSON.parse(process.env.UNSLOTH_TANDEM_OPTIONS)
+  const options: EngageOptions = process.env.UNSLOTH_ENGAGE_OPTIONS
+    ? JSON.parse(process.env.UNSLOTH_ENGAGE_OPTIONS)
     : {}
   let config
   try {
@@ -46,12 +46,12 @@ async function main(): Promise<number> {
     return 2
   }
 
-  const { db, storage } = openStore(config.reconDbPath)
+  const { db, storage } = openStore(config.engageDbPath)
   const state = normalize(await loadState(storage), config.rotation, config.stateThreadLimit)
 
   switch (verb ?? "status") {
     case "delegate": {
-      let workdir = process.env.UNSLOTH_TANDEM_WORKDIR || process.env.HOME || "."
+      let workdir = process.env.UNSLOTH_ENGAGE_WORKDIR || process.env.HOME || "."
       let files: string[] | undefined
       const words: string[] = []
       for (let i = 0; i < args.length; i++) {
@@ -173,7 +173,7 @@ async function main(): Promise<number> {
     case "status": {
       const tokens = state.usage.reduce((n, u) => n + u.prompt + u.completion, 0)
       console.log(JSON.stringify({
-        dbPath: config.reconDbPath,
+        dbPath: config.engageDbPath,
         brief: state.brief,
         steering: state.steering.slice(-5),
         feedback: state.feedback.slice(-5),

@@ -2,12 +2,12 @@ import { describe, expect, test } from "bun:test"
 import { buildTaskMessages, scoreSource, rankSources } from "../src/context"
 import { operatorContext } from "../src/delegate"
 import type { ChatMessage } from "../src/unsloth"
-import { emptyState, normalize, type TandemState } from "../src/state"
-import type { TandemConfig } from "../src/config"
+import { emptyState, normalize, type EngageState } from "../src/state"
+import type { EngageConfig } from "../src/config"
 
 const task = "add a reload button to the polybar config"
 
-function config(): TandemConfig {
+function config(): EngageConfig {
   return {
     rarebox: { base: "http://x", key: "k" },
     minifridge: { base: "http://x", key: "k" },
@@ -19,7 +19,7 @@ function config(): TandemConfig {
     schedule: { enabled: false, intervalMinutes: 120 },
     maxPendingProposals: 3,
     stateThreadLimit: 12,
-    reconDbPath: ":memory:",
+    engageDbPath: ":memory:",
     contextStrategy: "budget",
   }
 }
@@ -31,7 +31,7 @@ function sources(n: number): { path: string; snippet: string }[] {
   }))
 }
 
-function stateWithThread(n: number): TandemState {
+function stateWithThread(n: number): EngageState {
   return normalize(
     {
       ...emptyState(),

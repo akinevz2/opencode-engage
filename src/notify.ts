@@ -14,8 +14,8 @@ export function notifyProposal(title: string, body: string): void {
   try {
     const chatWin = existsSync(CHAT_WIN) ? readFileSync(CHAT_WIN, "utf8").trim() : ""
     const script = chatWin
-      ? `dunstify -t 0 --action="back_chat,Back to opencode chat" ${shellQuote(`unsloth-tandem: ${title}`)} ${shellQuote(body)}; herbstclient jumpto ${shellQuote(chatWin)} 2>/dev/null`
-      : `dunstify -t 0 ${shellQuote(`unsloth-tandem: ${title}`)} ${shellQuote(body)}`
+      ? `dunstify -t 0 --action="back_chat,Back to opencode chat" ${shellQuote(`unsloth-engage: ${title}`)} ${shellQuote(body)}; herbstclient jumpto ${shellQuote(chatWin)} 2>/dev/null`
+      : `dunstify -t 0 ${shellQuote(`unsloth-engage: ${title}`)} ${shellQuote(body)}`
     spawn("bash", ["-c", script], { detached: true, stdio: "ignore" }).unref()
   } catch {
     /* notifications are best-effort */

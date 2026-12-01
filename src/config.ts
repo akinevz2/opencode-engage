@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs"
 import { homedir } from "node:os"
 
 /** Options come from the `plugins` entry in opencode.json(c); every field optional. */
-export interface TandemOptions {
+export interface EngageOptions {
   rarebox?: { baseURL?: string; apiKeyEnv?: string }
   minifridge?: { baseURL?: string; tokenEnv?: string; tokenFile?: string }
   planner?: string
@@ -13,7 +13,7 @@ export interface TandemOptions {
   schedule?: { enabled?: boolean; intervalMinutes?: number }
   maxPendingProposals?: number
   stateThreadLimit?: number
-  reconDbPath?: string
+  engageDbPath?: string
   contextStrategy?: "frontload" | "budget"
 }
 
@@ -22,7 +22,7 @@ export interface Endpoint {
   key: string
 }
 
-export interface TandemConfig {
+export interface EngageConfig {
   rarebox: Endpoint
   minifridge: Endpoint
   planner: string
@@ -33,7 +33,7 @@ export interface TandemConfig {
   schedule: { enabled: boolean; intervalMinutes: number }
   maxPendingProposals: number
   stateThreadLimit: number
-  reconDbPath: string
+  engageDbPath: string
   contextStrategy: "frontload" | "budget"
 }
 
@@ -64,15 +64,15 @@ function readTokenFile(path?: string): string {
   }
 }
 
-export function resolveConfig(options: TandemOptions = {}): TandemConfig {
+export function resolveConfig(options: EngageOptions = {}): EngageConfig {
   const rareKey =
     process.env[options.rarebox?.apiKeyEnv ?? "RAREBOX_API_KEY"] ?? ""
   const minifridgeToken =
     process.env[options.minifridge?.tokenEnv ?? "UNSLOTH_MINIFRIDGE_TOKEN"] ??
     readTokenFile(options.minifridge?.tokenFile)
-  if (!rareKey) throw new Error("unsloth-tandem: RAREBOX_API_KEY (or configured env) is not set")
+  if (!rareKey) throw new Error("unsloth-engage: RAREBOX_API_KEY (or configured env) is not set")
   if (!minifridgeToken)
-    throw new Error("unsloth-tandem: minifridge token not found (env or token file)")
+    throw new Error("unsloth-engage: minifridge token not found (env or token file)")
   return {
     rarebox: {
       base: options.rarebox?.baseURL ?? DEFAULTS.rareboxBase,
@@ -93,8 +93,8 @@ export function resolveConfig(options: TandemOptions = {}): TandemConfig {
     },
     maxPendingProposals: options.maxPendingProposals ?? DEFAULTS.maxPendingProposals,
     stateThreadLimit: options.stateThreadLimit ?? DEFAULTS.stateThreadLimit,
-    reconDbPath:
-      options.reconDbPath ?? `${homedir()}/.local/state/unsloth-tandem/recon.db`,
+    engageDbPath:
+      options.engageDbPath ?? `${homedir()}/.local/state/unsloth-engage/engage.db`,
     contextStrategy: options.contextStrategy ?? DEFAULTS.contextStrategy,
   }
 }

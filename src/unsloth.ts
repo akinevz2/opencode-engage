@@ -1,4 +1,4 @@
-import type { Endpoint, TandemConfig } from "./config"
+import type { Endpoint, EngageConfig } from "./config"
 
 const CHAT_TIMEOUT_MS = 150_000
 const META_TIMEOUT_MS = 30_000
@@ -117,7 +117,7 @@ export async function chatJson<T>(
 
 /** Real tokenizer counts from the Unsloth API; null when the probe fails. */
 export async function countTokens(
-  config: TandemConfig,
+  config: EngageConfig,
   model: string,
   messages: ChatMessage[],
 ): Promise<number | null> {
@@ -143,7 +143,7 @@ export interface ModelWindowInfo {
 
 /** Serving window (not the native one) — this is what the governor must budget against. */
 export async function modelWindow(
-  config: TandemConfig,
+  config: EngageConfig,
   model: string,
 ): Promise<ModelWindowInfo | null> {
   try {
@@ -165,7 +165,7 @@ export async function modelWindow(
 
 /** Fire-and-forget warm load with a serving-window bump and a reasoning budget. */
 export function warmup(
-  config: TandemConfig,
+  config: EngageConfig,
   model: string,
   opts: { alongside?: boolean; maxSeqLength?: number } = {},
 ): void {

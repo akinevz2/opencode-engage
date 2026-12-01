@@ -1,6 +1,6 @@
-import type { TandemConfig } from "./config"
+import type { EngageConfig } from "./config"
 import { countTokens, modelWindow, type ChatMessage } from "./unsloth"
-import type { TandemState } from "./state"
+import type { EngageState } from "./state"
 
 export type ContextStrategy = "frontload" | "budget"
 
@@ -59,8 +59,8 @@ export interface TaskPayloadInput {
  * under the serving-window budget. Context arrives as it is needed.
  */
 export async function buildTaskMessages(
-  config: TandemConfig,
-  state: TandemState,
+  config: EngageConfig,
+  state: EngageState,
   input: TaskPayloadInput,
   opts: {
     strategy: ContextStrategy

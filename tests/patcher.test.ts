@@ -21,7 +21,7 @@ describe("workdir guard", () => {
 
 describe("operation preview and apply", () => {
   test("create/edit/delete round-trip with unique-search enforcement", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "tandem-patch-"))
+    const dir = await mkdtemp(join(tmpdir(), "engage-patch-"))
     try {
       await mkdir(join(dir, "src"), { recursive: true })
       await writeFile(join(dir, "src", "a.ts"), "export const x = 1\nexport const y = 2\n")
@@ -54,7 +54,7 @@ describe("operation preview and apply", () => {
     }
   })
   test("apply stops at the first unpreviewed or failed operation", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "tandem-patch-"))
+    const dir = await mkdtemp(join(tmpdir(), "engage-patch-"))
     try {
       const ops: FileOperation[] = [
         { action: "create", path: "ok.txt", content: "1" },

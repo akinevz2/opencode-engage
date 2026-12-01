@@ -114,7 +114,7 @@ export function recordResult(db: ReconDb, path: string, ok: boolean): void {
   ).run(ok ? 1 : 0, ok ? 0 : 1, new Date().toISOString(), path)
 }
 
-/** The whole tandem state (state, proposals, lock) lives in the kv table. */
+/** The whole engage state (state, proposals, lock) lives in the kv table. */
 export function jsonStorage(db: ReconDb): JsonStorage {
   return {
     async get(key: string): Promise<unknown> {

@@ -30,7 +30,7 @@ describe("kv storage over sqlite", () => {
     await storage.set("some-key", { nested: [1, 2, 3] })
     expect(await storage.get("some-key")).toEqual({ nested: [1, 2, 3] })
   })
-  test("tandem state functions work unchanged over kv storage", async () => {
+  test("engage state functions work unchanged over kv storage", async () => {
     const db = openReconDb(":memory:")
     const storage = jsonStorage(db)
     seedIfEmpty(db)

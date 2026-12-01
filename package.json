@@ -1,14 +1,14 @@
 {
-  "name": "opencode-unsloth-tandem",
+  "name": "opencode-unsloth-engage",
   "version": "0.1.0",
-  "description": "Unsloth tandem hardening pipeline: GLM-4.7-Flash plans, a rotating minifridge model implements, GLM reviews — as an OpenCode plugin",
+  "description": "Unsloth engage hardening pipeline: GLM-4.7-Flash plans, a rotating minifridge model implements, GLM reviews — as an OpenCode plugin",
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
     "./cli": "./src/cli.ts"
   },
   "bin": {
-    "unsloth-tandem": "./src/cli.ts"
+    "unsloth-engage": "./src/cli.ts"
   },
   "files": [
     "src",
