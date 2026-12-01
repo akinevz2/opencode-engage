@@ -1,7 +1,5 @@
 import type { TandemConfig } from "./config"
 import { countTokens, modelWindow, type ChatMessage } from "./unsloth"
-import type { Plan } from "./governor"
-import type { ReconBundle } from "./recon"
 import type { TandemState } from "./state"
 
 export type ContextStrategy = "frontload" | "budget"
@@ -14,13 +12,10 @@ export interface PayloadMeta {
   injected: string[]
 }
 
-/**
- * Relevance of an observation to the task: shared tokens between the plan text
- * and the observation path (length > 2 to skip noise).
- */
-export function scoreObservation(planText: string, path: string): number {
+/** Relevance of a source to the task: shared tokens between task text and path. */
+export function scoreSource(taskText: string, path: string): number {
   const words = new Set(
-    String(planText).toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 2),
+    String(taskText).toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 2),
   )
   const pathWords = String(path).toLowerCase().split(/[^a-z0-9]+/)
   let score = 0
@@ -30,103 +25,98 @@ export function scoreObservation(planText: string, path: string): number {
   return score
 }
 
-export function rankObservations(
-  planText: string,
-  bundles: ReconBundle[],
-): { path: string; status: number; snippet: string }[] {
-  const ranked: { path: string; status: number; snippet: string; score: number }[] = []
-  for (const bundle of bundles) {
-    for (const observation of bundle.observations) {
-      ranked.push({ ...observation, score: scoreObservation(planText, observation.path) })
-    }
-  }
-  ranked.sort((a, b) => b.score - a.score)
-  return ranked
+export interface Source {
+  path: string
+  snippet: string
 }
 
-function trimThread(content: string, cap = 1500): string {
+export function rankSources(taskText: string, sources: Source[]): Source[] {
+  return [...sources]
+    .map((s) => ({ ...s, score: scoreSource(taskText, s.path) }))
+    .sort((a, b) => b.score - a.score)
+    .map(({ path, snippet }) => ({ path, snippet }))
+}
+
+function trim(content: string, cap = 1500): string {
   return String(content).slice(0, cap)
 }
 
-const INLINE_THREAD = 2 // core payload keeps only the last two exchanges
-const INLINE_OBSERVATIONS = 8
-const SNIPPET_CORE = 500
+const INLINE_THREAD = 2
+const INLINE_SOURCES = 10
+const SNIPPET_CORE = 1200
+
+export interface TaskPayloadInput {
+  task: string
+  workdir: string
+  sources: Source[]
+}
 
 /**
- * Builds the implementer messages.
- *
- * frontload: everything at once (thread up to the state cap, top observations,
- *            full 500-char snippets) — the pre-feature behavior.
- * budget:    a minimal core (summary, last INLINE_THREAD exchanges, plan, the
- *            most relevant observations), then optional blocks are added only
- *            while the REAL tokenizer count stays under the serving budget —
- *            context is augmented as it is needed, not initialised up front.
+ * Budget-gated task context: a minimal core (implementer system + operator
+ * constraints, the last two thread exchanges, the task, the most relevant
+ * sources), then optional blocks — older thread exchanges, remaining sources,
+ * deeper snippets — are injected ONLY while the real tokenizer count stays
+ * under the serving-window budget. Context arrives as it is needed.
  */
-export async function buildImplementerMessages(
+export async function buildTaskMessages(
   config: TandemConfig,
   state: TandemState,
-  plan: Plan,
-  bundles: ReconBundle[],
+  input: TaskPayloadInput,
   opts: {
     strategy: ContextStrategy
+    systemContent: string
     measure?: (messages: ChatMessage[]) => Promise<number | null>
     budgetFraction?: number
     outputBuffer?: number
-    /** Fixed window basis (tests/bench); live runs auto-detect from the model. */
     windowTokens?: number
   },
 ): Promise<{ messages: ChatMessage[]; meta: PayloadMeta }> {
   const measure = opts.measure ?? ((messages) => countTokens(config, state.active, messages))
   const budgetFraction = opts.budgetFraction ?? 0.8
   const outputBuffer = opts.outputBuffer ?? 3500
-  const planText = JSON.stringify(plan)
-  const systemContent = IMPLEMENTER_CONTENT(state)
-  const ranked = rankObservations(planText, bundles)
+  const taskText = `${input.task} ${input.workdir}`
+  const ranked = rankSources(taskText, input.sources)
   const deferred: string[] = []
   const injected: string[] = []
 
+  const coreSources = ranked.slice(0, INLINE_SOURCES).map((s) => ({
+    path: s.path,
+    snippet: trim(s.snippet, SNIPPET_CORE),
+  }))
+  const coreThread = state.thread.slice(-INLINE_THREAD).map((m) => ({ role: m.role, content: trim(m.content) }))
+  const core: ChatMessage[] = [
+    { role: "system", content: opts.systemContent },
+    ...coreThread,
+    { role: "user", content: JSON.stringify({ task: input.task, workdir: input.workdir, sources: coreSources }) },
+  ]
+
   if (opts.strategy === "frontload") {
     const messages: ChatMessage[] = [
-      { role: "system", content: systemContent },
-      ...state.thread,
-      { role: "user", content: JSON.stringify({ plan, observations: ranked.slice(0, 12).map((o) => ({ path: o.path, status: o.status, snippet: o.snippet.slice(0, SNIPPET_CORE) })) }) },
+      { role: "system", content: opts.systemContent },
+      ...state.thread.map((m) => ({ role: m.role, content: trim(m.content, 4000) })),
+      { role: "user", content: JSON.stringify({ task: input.task, workdir: input.workdir, sources: ranked.slice(0, 24).map((s) => ({ path: s.path, snippet: trim(s.snippet, SNIPPET_CORE) })) }) },
     ]
-    return { messages, meta: { strategy: "frontload", coreTokens: null, finalTokens: await measure(messages), deferred, injected: ["full thread", "observations 12x500"] } }
+    return { messages, meta: { strategy: "frontload", coreTokens: null, finalTokens: await measure(messages), deferred, injected: ["full thread", "sources 24"] } }
   }
 
-  // ---- core payload: as small as viable ----
-  const coreObservations = ranked.slice(0, INLINE_OBSERVATIONS).map((o) => ({
-    path: o.path,
-    status: o.status,
-    snippet: o.snippet.slice(0, SNIPPET_CORE),
-  }))
-  const coreThread = state.thread.slice(-INLINE_THREAD).map((m) => ({ role: m.role, content: trimThread(m.content) }))
-  const core: ChatMessage[] = [
-    { role: "system", content: systemContent },
-    ...coreThread,
-    { role: "user", content: JSON.stringify({ plan, observations: coreObservations }) },
-  ]
   const coreTokens = await measure(core)
-  injected.push(`thread last ${coreThread.length}`, `observations ${coreObservations.length}x${SNIPPET_CORE}`)
+  injected.push(`thread last ${coreThread.length}`, `sources ${coreSources.length}x${SNIPPET_CORE}`)
 
-  // ---- budget-gated augmentation: add blocks while the window allows ----
   const windowTokens =
     opts.windowTokens ?? (await modelWindow(config, state.active))?.contextLength ?? config.maxSeqLength
   const promptBudget = Math.round(windowTokens * budgetFraction) - outputBuffer
   const messages: ChatMessage[] = [...core]
-  let tokens = coreTokens
-  void tokens
 
   const fits = async (candidate: ChatMessage[]): Promise<boolean> => {
     const t = await measure(candidate)
     return t == null ? false : t <= promptBudget
   }
 
-  // older thread exchanges, two at a time, oldest-first from the cut point
+  // older thread exchanges, two at a time
   const backlog = state.thread.slice(0, Math.max(0, state.thread.length - INLINE_THREAD))
   for (let i = backlog.length - 2; i >= 0; i -= 2) {
-    const chunk = backlog.slice(Math.max(0, i), i + 2).map((m) => ({ role: m.role, content: trimThread(m.content) }))
-    const candidate = [messages[0], ...chunk, ...messages.slice(1)]
+    const chunk = backlog.slice(Math.max(0, i), i + 2).map((m) => ({ role: m.role, content: trim(m.content) }))
+    const candidate: ChatMessage[] = [messages[0], ...chunk, ...messages.slice(1)]
     if (await fits(candidate)) {
       messages.splice(1, 0, ...chunk)
       injected.push(`thread +${chunk.length}`)
@@ -136,55 +126,52 @@ export async function buildImplementerMessages(
     }
   }
 
-  // remaining observations, four at a time
-  const remaining = ranked.slice(INLINE_OBSERVATIONS)
+  // remaining sources, four at a time
+  const remaining = ranked.slice(INLINE_SOURCES)
   for (let i = 0; i < remaining.length; i += 4) {
-    const chunk = remaining.slice(i, i + 4).map((o) => ({ path: o.path, status: o.status, snippet: o.snippet.slice(0, SNIPPET_CORE) }))
-    const candidate = [...messages.slice(0, -1), { role: "user" as const, content: JSON.stringify({ plan, observations: [...currentObservations(messages), ...chunk] }) }]
+    const chunk = remaining.slice(i, i + 4).map((s) => ({ path: s.path, snippet: trim(s.snippet, SNIPPET_CORE) }))
+    const current = currentSources(messages)
+    const candidate: ChatMessage[] = [
+      ...messages.slice(0, -1),
+      { role: "user", content: JSON.stringify({ task: input.task, workdir: input.workdir, sources: [...current, ...chunk] }) },
+    ]
     if (await fits(candidate)) {
       messages[messages.length - 1] = candidate[candidate.length - 1]
-      injected.push(`observations +${chunk.length}`)
+      injected.push(`sources +${chunk.length}`)
     } else {
-      deferred.push(`observations x${chunk.length}`)
+      deferred.push(`sources x${chunk.length}`)
       break
     }
   }
 
-  // deepen snippets for the top observations if the window still allows,
-  // preserving every observation already injected
-  const deepObservations = currentObservations(messages).map((o) => {
-    const full = ranked.find((r) => r.path === o.path)
-    return full && ranked.indexOf(full) < INLINE_OBSERVATIONS
-      ? { ...o, snippet: full.snippet.slice(0, 1500) }
-      : o
+  // deepen core-source snippets if the window still allows
+  const deepSources = currentSources(messages).map((s) => {
+    const full = ranked.find((r) => r.path === s.path)
+    return full && ranked.indexOf(full) < INLINE_SOURCES
+      ? { ...s, snippet: trim(full.snippet, 2500) }
+      : s
   })
-  const deepMessages: ChatMessage[] = [...messages.slice(0, -1), {
-    role: "user",
-    content: JSON.stringify({ plan, observations: deepObservations }),
-  }]
+  const deepMessages: ChatMessage[] = [
+    ...messages.slice(0, -1),
+    { role: "user", content: JSON.stringify({ task: input.task, workdir: input.workdir, sources: deepSources }) },
+  ]
   if (await fits(deepMessages)) {
     messages[messages.length - 1] = deepMessages[deepMessages.length - 1]
-    injected.push("snippets 1500")
+    injected.push("snippets 2500")
   } else {
-    deferred.push("snippets 1500")
+    deferred.push("snippets 2500")
   }
 
   const finalTokens = await measure(messages)
   return { messages, meta: { strategy: "budget", coreTokens, finalTokens, deferred, injected } }
 }
 
-function currentObservations(messages: ChatMessage[]): { path: string; status: number; snippet: string }[] {
+function currentSources(messages: ChatMessage[]): Source[] {
   try {
-    const last = messages[messages.length - 1]
-    return JSON.parse(last.content).observations ?? []
+    return JSON.parse(messages[messages.length - 1].content).sources ?? []
   } catch {
     return []
   }
 }
 
-
-function IMPLEMENTER_CONTENT(state: TandemState): string {
-  return state.summary
-    ? `You are the IMPLEMENTER for a hardening/development pipeline that configures systems through their HTTP API. Ground every operation in the observation bundle. Summary of earlier work:\n${state.summary}`
-    : "You are the IMPLEMENTER for a hardening/development pipeline that configures systems through their HTTP API. Ground every operation in the observation bundle."
-}
+/** Kept for API-oriented flows; observations are just sources with a bundle wrapper. */

@@ -1,7 +1,8 @@
 import { Database } from "bun:sqlite"
 import { mkdirSync } from "node:fs"
 import { dirname } from "node:path"
-import { PROPOSAL_PREFIX, STATE_KEY, type JsonStorage } from "./state"
+import { TASK_PREFIX } from "./tasks"
+import { STATE_KEY, type JsonStorage } from "./state"
 
 /** Seed catalog: known read-only surfaces worth probing by default. */
 export const DEFAULT_SEED = [
@@ -153,7 +154,7 @@ export async function migrateLegacy(
       moved++
     }
   }
-  const legacyProposals = await legacy.scan({ prefix: PROPOSAL_PREFIX })
+  const legacyProposals = await legacy.scan({ prefix: TASK_PREFIX })
   for (const entry of legacyProposals.entries) {
     if ((await kv.get(entry.key)) == null) {
       await kv.set(entry.key, entry.value)

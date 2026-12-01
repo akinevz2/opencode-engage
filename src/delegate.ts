@@ -1,0 +1,148 @@
+import type { TandemConfig } from "./config"
+import { chat, chatJson, setUsageSink, type UsageRecord } from "./unsloth"
+import { IMPLEMENTER_SYSTEM, SUMMARIZER_SYSTEM, type ImplementerOutput } from "./prompts"
+import { buildTaskMessages, type ContextStrategy } from "./context"
+import { gatherSources } from "./workspace"
+import { previewOperations } from "./patcher"
+import type { TaskRecord } from "./operations"
+import { saveTask, type TaskMeta } from "./tasks"
+import { log, type TandemState } from "./state"
+import type { JsonStorage } from "./state"
+
+export interface DelegateInput {
+  task: string
+  workdir: string
+  files?: string[]
+}
+
+export type DelegateOutcome =
+  | { kind: "task"; task: TaskRecord }
+  | { kind: "none"; reason: string }
+
+const THREAD_SLICE = 1500
+
+/**
+ * Delegates one implementation task to the local implementer model with
+ * budget-balanced context (workspace recon -> relevance ranking -> gated
+ * injection). Produces a previewed, unapplied task for operator review.
+ */
+export async function runDelegate(
+  config: TandemConfig,
+  state: TandemState,
+  storage: JsonStorage,
+  input: DelegateInput,
+  strategyOverride?: ContextStrategy,
+): Promise<DelegateOutcome> {
+  const strategy = strategyOverride ?? config.contextStrategy ?? "budget"
+  const usage: UsageRecord[] = []
+  setUsageSink((u) => {
+    usage.push(u)
+    state.usage.push(u)
+    if (state.usage.length > 50) state.usage = state.usage.slice(-50)
+  })
+  try {
+    const sources = await gatherSources(input.workdir, input.task, { force: input.files })
+    const constraints = operatorContext(state)
+    const systemContent =
+      IMPLEMENTER_SYSTEM + (constraints ? `\n\nOperator constraints (binding):\n${constraints}` : "")
+    const { messages, meta } = await buildTaskMessages(config, state, {
+      task: input.task,
+      workdir: input.workdir,
+      sources,
+    }, { strategy, systemContent })
+
+    let parsed: ImplementerOutput
+    try {
+      parsed = await chatJson<ImplementerOutput>(config.minifridge, state.active, messages, 10240)
+    } catch (e) {
+      const reason = `implementer error: ${(e as Error).message}`
+      log(state, `delegate ${input.workdir}: ${reason}`)
+      return { kind: "none", reason }
+    }
+
+    const operations = Array.isArray(parsed.operations) ? parsed.operations : []
+    if (operations.length === 0 && !(parsed.questions?.length)) {
+      const reason = "malformed implementation shape (no operations/questions)"
+      log(state, `delegate ${input.workdir}: ${reason}`)
+      return { kind: "none", reason }
+    }
+
+    const preview = await previewOperations(input.workdir, operations)
+    const id = `t${Date.now()}`
+    const task: TaskRecord = {
+      id,
+      ts: new Date().toISOString(),
+      task: input.task,
+      workdir: input.workdir,
+      status: "implemented",
+      implementer: state.active,
+      operations,
+      summary: String(parsed.summary ?? ""),
+      questions: Array.isArray(parsed.questions) ? parsed.questions.map(String) : [],
+      answers: [],
+      preview,
+      meta: {
+        injected: meta.injected,
+        deferred: meta.deferred,
+        coreTokens: meta.coreTokens,
+        finalTokens: meta.finalTokens,
+      },
+    }
+    await saveTask(storage, task)
+    const metaEntry: TaskMeta = {
+      id,
+      ts: task.ts,
+      task: task.task,
+      workdir: task.workdir,
+      status: task.status,
+      implementer: task.implementer,
+    }
+    state.tasks.push(metaEntry)
+    if (state.tasks.length > 30) state.tasks = state.tasks.slice(-30)
+    state.thread.push({ role: "user", content: `Task: ${input.task} (${input.workdir})`.slice(0, THREAD_SLICE) })
+    state.thread.push({ role: "assistant", content: String(parsed.summary ?? "").slice(0, THREAD_SLICE) })
+    log(state, `task ${id} by ${state.active}: ${operations.length} op(s) [ctx:${meta.finalTokens ?? "?"} injected:${meta.injected.length} deferred:${meta.deferred.length}]`)
+    return { kind: "task", task }
+  } finally {
+    setUsageSink(null)
+  }
+}
+
+export function operatorContext(state: TandemState): string {
+  const parts: string[] = []
+  if (state.spec.invariants.length > 0) {
+    parts.push(`Binding invariants:\n${state.spec.invariants.map((i, n) => `${n + 1}. ${i}`).join("\n")}`)
+  }
+  if (state.steering.length > 0) {
+    parts.push(`Operator steering (binding):\n${state.steering.slice(-5).map((s) => `- ${s.directive}`).join("\n")}`)
+  }
+  if (state.feedback.length > 0) {
+    parts.push(`Operator feedback:\n${state.feedback.slice(-5).map((f) => `- ${f.feature}: ${f.note}`).join("\n")}`)
+  }
+  return parts.join("\n\n")
+}
+
+/** Compaction of the implementer working memory (kept from the governor). */
+export async function compactMemory(
+  config: TandemConfig,
+  state: TandemState,
+): Promise<string> {
+  if (!state.thread.length && !state.summary) return "nothing to compact"
+  try {
+    state.summary = await chat(
+      config.minifridge,
+      config.summarizer,
+      [
+        { role: "system", content: SUMMARIZER_SYSTEM },
+        { role: "user", content: JSON.stringify({ summary: state.summary, thread: state.thread.slice(-10) }) },
+      ],
+      512,
+      0.1,
+    )
+    state.thread = []
+    return "summarized"
+  } catch {
+    state.thread = state.thread.slice(-2)
+    return "truncate (summarizer unavailable)"
+  }
+}

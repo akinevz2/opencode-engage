@@ -1,33 +1,22 @@
 #!/usr/bin/env bun
 /**
- * Standalone CLI for the unsloth tandem pipeline.
+ * Standalone CLI for the unsloth tandem delegation engine.
  *
  * Runs outside OpenCode against the same SQLite store the plugin uses
  * (~/.local/state/unsloth-tandem/recon.db), so manual invocation and
  * introspection need no live session:
  *
- *   bun run src/cli.ts step            one pipeline pass
- *   bun run src/cli.ts loop <n>        n back-to-back passes
- *   bun run src/cli.ts status          state, stats, catalog, recent log
- *   bun run src/cli.ts show <id>       full proposal JSON
- *   bun run src/cli.ts approve <id>    apply the proposal's API operations
- *   bun run src/cli.ts reject <id> [reason]
- *   bun run src/cli.ts paths [add|remove <path>]
+ *   bun run src/cli.ts delegate [--workdir <dir>] [--files a,b] <task words...>
+ *   bun run src/cli.ts show <id> | apply <id> | answer <id> <text> | reject <id> [reason]
+ *   bun run src/cli.ts status | compact
+ *   bun run src/cli.ts init <goal> | steer <directive> | feedback <feature> <note> | spec add|remove <invariant>
  */
 import { resolveConfig, type TandemOptions } from "./config"
-import {
-  openReconDb,
-  seedIfEmpty,
-  jsonStorage,
-  listPathsDetailed,
-  addPath,
-  removePath,
-  type ReconDb,
-} from "./recondb"
-import { getProposal, loadState, log, normalize, saveState } from "./state"
-import { runStep } from "./pipeline"
-import { applyProposal, rejectProposal } from "./apply"
-import { guardOperations } from "./executor"
+import { openReconDb, seedIfEmpty, jsonStorage, type ReconDb } from "./recondb"
+import { loadState, log, normalize, saveState } from "./state"
+import { runDelegate, compactMemory } from "./delegate"
+import { applyOperations } from "./patcher"
+import { getTask, markTask, saveTask } from "./tasks"
 
 function openStore(file: string): { db: ReconDb; storage: ReturnType<typeof jsonStorage> } {
   const db = openReconDb(file)
@@ -35,10 +24,20 @@ function openStore(file: string): { db: ReconDb; storage: ReturnType<typeof json
   return { db, storage: jsonStorage(db) }
 }
 
+function usage(): string {
+  return [
+    "usage: cli.ts delegate [--workdir <dir>] [--files a,b] <task words...>",
+    "            show <id> | apply <id> | answer <id> <text> | reject <id> [reason]",
+    "            status | compact",
+    "            init <goal> | steer <directive> | feedback <feature> <note> | spec add|remove <invariant>",
+  ].join("\n")
+}
+
 async function main(): Promise<number> {
   const [verb, ...args] = process.argv.slice(2)
-  const optionsEnv = process.env.UNSLOTH_TANDEM_OPTIONS
-  const options: TandemOptions = optionsEnv ? JSON.parse(optionsEnv) : {}
+  const options: TandemOptions = process.env.UNSLOTH_TANDEM_OPTIONS
+    ? JSON.parse(process.env.UNSLOTH_TANDEM_OPTIONS)
+    : {}
   let config
   try {
     config = resolveConfig(options)
@@ -51,54 +50,82 @@ async function main(): Promise<number> {
   const state = normalize(await loadState(storage), config.rotation, config.stateThreadLimit)
 
   switch (verb ?? "status") {
-    case "step": {
-      const outcome = await runStep(config, state, storage, db)
-      await saveState(storage, state)
-      console.log(outcome.kind === "proposal"
-        ? `proposal ${outcome.proposal.id} (${outcome.proposal.target}: ${outcome.proposal.title})`
-        : outcome.reason)
-      if (outcome.notes.length) console.log(`\nre-reason notes:\n${outcome.notes.join("\n\n")}`)
-      return 0
-    }
-    case "loop": {
-      const count = Math.max(1, Math.min(10, Number(args[0]) || 2))
-      for (let i = 0; i < count; i++) {
-        const outcome = await runStep(config, state, storage, db)
-        await saveState(storage, state)
-        console.log(`pass ${i + 1}/${count}: ${outcome.kind === "proposal" ? `proposal ${outcome.proposal.id}` : outcome.reason}`)
+    case "delegate": {
+      let workdir = process.env.UNSLOTH_TANDEM_WORKDIR || process.env.HOME || "."
+      let files: string[] | undefined
+      const words: string[] = []
+      for (let i = 0; i < args.length; i++) {
+        if (args[i] === "--workdir") workdir = args[++i]
+        else if (args[i] === "--files") files = (args[++i] ?? "").split(",").filter(Boolean)
+        else words.push(args[i])
       }
-      return 0
-    }
-    case "status": {
-      const pending = state.proposals.filter((p) => p.status === "proposed")
-      console.log(JSON.stringify({
-        dbPath: config.reconDbPath,
-        brief: state.brief,
-        steering: state.steering.slice(-5),
-        feedback: state.feedback.slice(-5),
-        invariants: state.spec.invariants,
-        active: state.active,
-        rotation: state.rotation,
-        stats: state.stats,
-        pendingProposals: pending.map((p) => ({ id: p.id, target: p.target, title: p.title, requiresUi: p.requiresUi })),
-        probeCatalog: listPathsDetailed(db).length,
-        threadLength: state.thread.length,
-        operatorNotes: state.operatorNotes.slice(-5),
-        recentLog: state.log.slice(-8),
-      }, null, 2))
+      const task = words.join(" ").trim()
+      if (!task) {
+        console.log(usage())
+        return 2
+      }
+      const outcome = await runDelegate(config, state, storage, { task, workdir, files })
+      await saveState(storage, state)
+      if (outcome.kind === "none") {
+        console.log(outcome.reason)
+        return 1
+      }
+      const t = outcome.task
+      console.log(`task ${t.id} (${t.implementer}) — ${t.operations.length} operation(s)`)
+      console.log(`summary: ${t.summary}`)
+      for (const p of t.preview) {
+        console.log(`${p.ok ? "OK " : "BAD"} ${p.op.action} ${p.op.path}${p.error ? ` (${p.error})` : ""}`)
+      }
+      if (t.questions.length) console.log(`questions:\n- ${t.questions.join("\n- ")}`)
       return 0
     }
     case "show": {
-      const proposal = await getProposal(storage, args[0] ?? "")
-      console.log(proposal ? JSON.stringify(proposal, null, 2) : `no proposal ${args[0]}`)
-      return proposal ? 0 : 1
+      const task = await getTask(storage, args[0] ?? "")
+      console.log(task ? JSON.stringify(task, null, 2) : `no task ${args[0]}`)
+      return task ? 0 : 1
     }
-    case "approve": {
-      console.log(await applyProposal(config, state, storage, args[0] ?? ""))
+    case "apply": {
+      const task = await getTask(storage, args[0] ?? "")
+      if (!task) {
+        console.log(`no task ${args[0]}`)
+        return 1
+      }
+      if (task.status !== "implemented") {
+        console.log(`task ${task.id} is ${task.status}, not implemented`)
+        return 1
+      }
+      const result = await applyOperations(task.workdir, task.operations, task.preview)
+      await markTask(storage, state.tasks, task.id, result.failed ? "implemented" : "applied")
+      log(state, `apply ${task.id} (cli): ${result.applied.length} applied`)
+      await saveState(storage, state)
+      console.log(`${result.applied.length} applied: ${result.applied.join(", ") || "none"}`)
+      if (result.failed) console.log(`STOPPED at ${result.failed.path}: ${result.failed.error}`)
+      return result.failed ? 1 : 0
+    }
+    case "answer": {
+      const task = await getTask(storage, args[0] ?? "")
+      if (!task) {
+        console.log(`no task ${args[0]}`)
+        return 1
+      }
+      task.answers.push({ ts: new Date().toISOString(), text: args.slice(1).join(" ") })
+      saveTask(storage, task)
+      state.thread.push({ role: "user", content: `Answer for ${task.id}: ${args.slice(1).join(" ")}`.slice(0, 1500) })
+      await saveState(storage, state)
+      console.log(`answer recorded`)
       return 0
     }
     case "reject": {
-      console.log(await rejectProposal(state, storage, args[0] ?? "", args[1]))
+      const done = await markTask(storage, state.tasks, args[0] ?? "", "rejected")
+      log(state, `rejected ${args[0] ?? ""}${args[1] ? `: ${args.slice(1).join(" ")}` : ""}`)
+      await saveState(storage, state)
+      console.log(done ? `rejected ${args[0]}` : `no task ${args[0]}`)
+      return done ? 0 : 1
+    }
+    case "compact": {
+      const acted = await compactMemory(config, state)
+      await saveState(storage, state)
+      console.log(`compaction: ${acted}; thread now ${state.thread.length} messages`)
       return 0
     }
     case "init": {
@@ -115,7 +142,7 @@ async function main(): Promise<number> {
       if (state.steering.length > 20) state.steering = state.steering.slice(-20)
       log(state, `steering via cli: ${directive.slice(0, 80)}`)
       await saveState(storage, state)
-      console.log(`steering recorded; reaches the planner on the next pass`)
+      console.log(`steering recorded; binds the next delegation`)
       return 0
     }
     case "feedback": {
@@ -124,54 +151,45 @@ async function main(): Promise<number> {
       if (state.feedback.length > 20) state.feedback = state.feedback.slice(-20)
       log(state, `feedback via cli on ${String(feature).slice(0, 60)}`)
       await saveState(storage, state)
-      console.log(`feedback recorded; reaches the planner on the next pass`)
+      console.log(`feedback recorded; binds the next delegation`)
       return 0
     }
     case "spec": {
       const [sub, ...rest] = args
       const added: string[] = []
       const dropped: string[] = []
-      if (sub === "add" || sub === "remove") {
-        const text = rest.join(" ").trim()
-        if (sub === "add") {
-          if (text && !state.spec.invariants.includes(text)) {
-            state.spec.invariants.push(text)
-            added.push(text)
-          }
-        } else {
-          const before = state.spec.invariants.length
-          state.spec.invariants = state.spec.invariants.filter((i) => i !== text)
-          if (state.spec.invariants.length < before) dropped.push(text)
-        }
+      const text = rest.join(" ").trim()
+      if (sub === "add" && text && !state.spec.invariants.includes(text)) state.spec.invariants.push(text), added.push(text)
+      if (sub === "remove") {
+        const before = state.spec.invariants.length
+        state.spec.invariants = state.spec.invariants.filter((i) => i !== text)
+        if (state.spec.invariants.length < before) dropped.push(text)
       }
       log(state, `spec via cli: +${added.length} -${dropped.length} (total ${state.spec.invariants.length})`)
       await saveState(storage, state)
       console.log(JSON.stringify({ added, dropped, invariants: state.spec.invariants }, null, 2))
       return 0
     }
-    case "paths": {
-      const sub = args[0]
-      if (sub === "add" || sub === "remove") {
-        const path = args[1]
-        if (!path) {
-          console.error("usage: paths add|remove <path>")
-          return 2
-        }
-        if (sub === "add") {
-          if (!guardOperations([{ method: "GET", path }]).ok) {
-            console.error("path failed the read-only guard")
-            return 2
-          }
-          addPath(db, path, "manual")
-        } else {
-          removePath(db, path)
-        }
-      }
-      console.log(JSON.stringify(listPathsDetailed(db), null, 2))
+    case "status": {
+      const tokens = state.usage.reduce((n, u) => n + u.prompt + u.completion, 0)
+      console.log(JSON.stringify({
+        dbPath: config.reconDbPath,
+        brief: state.brief,
+        steering: state.steering.slice(-5),
+        feedback: state.feedback.slice(-5),
+        invariants: state.spec.invariants,
+        active: state.active,
+        rotation: state.rotation,
+        stats: state.stats,
+        tasks: state.tasks.slice(-10),
+        threadLength: state.thread.length,
+        usageTokens: tokens,
+        recentLog: state.log.slice(-8),
+      }, null, 2))
       return 0
     }
     default:
-      console.log("usage: cli.ts step | loop <n> | status | show <id> | approve <id> | reject <id> [reason] | paths [add|remove <path>]")
+      console.log(usage())
       return 0
   }
 }
