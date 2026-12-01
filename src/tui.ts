@@ -182,12 +182,17 @@ function paneLines(events: EngageEvent[], innerW: number): PaneLine[] {
   let prevKind: string | null = null
   const GUTTER = 11
   for (const ev of events.slice(-300)) {
+    // streamed chunks flush with their trailing newline — strip the
+    // leading/trailing runs so no phantom blank rows render between
+    // paragraphs (interior blank lines are intentional formatting)
+    const cleaned = ev.text.replace(/^\n+/, "").replace(/\n+$/, "")
+    if (!cleaned.trim()) continue
     if (ev.kind !== prevKind) {
       lines.push({ text: `${DIM}------ ${ev.kind} ------${RESET}` })
       prevKind = ev.kind
     }
     const color = colorFor(ev)
-    const wrapped = wrapText(ev.text, Math.max(16, innerW - GUTTER))
+    const wrapped = wrapText(cleaned, Math.max(16, innerW - GUTTER))
     wrapped.forEach((line, i) => {
       if (i === 0) lines.push({ ts: ev.ts.slice(11, 19), text: `${color}${line}${RESET}` })
       else lines.push({ text: `${color}${line}${RESET}` })
@@ -243,7 +248,10 @@ function drawPane(
  */
 export function wrapText(text: string, width: number): string[] {
   const out: string[] = []
-  for (const raw of String(text).split("\n")) {
+  const segments = String(text).split("\n")
+  while (segments.length && !segments[0].trim()) segments.shift()
+  while (segments.length && !segments[segments.length - 1].trim()) segments.pop()
+  for (const raw of segments) {
     const pad = (raw.match(/^ */)?.[0] ?? "").slice(0, Math.max(0, width - 4))
     const body = raw.trim()
     if (!body) {
