@@ -141,7 +141,7 @@ export async function beginProject(name?: string): Promise<{
     // a tag with this name survived the collapse (it was the viewed tag) —
     // set it aside so the fresh allocation succeeds
     const stamp = new Date().toISOString().replace(/[^0-9]/g, "").slice(-6)
-    hc(["rename_tag", tag, `${tag}-old-${stamp}`])
+    hc(["rename", tag, `${tag}-old-${stamp}`])
     if (hc(["add", tag]) === null) {
       return {
         tag,
@@ -223,7 +223,7 @@ export async function adoptPrompt(
   // adopt only runs when no project exists yet, so the fresh tag is focused
   const current = hc(["attr", "tags.focus.name"]) ?? "engage"
   let verified = current
-  if (current && hc(["rename_tag", current, tag]) !== null) {
+  if (current && hc(["rename", current, tag]) !== null) {
     verified = hc(["attr", "tags.focus.name"]) ?? current
     if (verified === current) {
       // rename did not stick (invalid name) — keep the computed tag only if
