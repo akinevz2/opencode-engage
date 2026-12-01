@@ -1,9 +1,10 @@
 #!/usr/bin/env bun
+import { emitEvent } from "./events"
 /**
  * Standalone CLI for the unsloth engage delegation engine.
  *
  * Runs outside OpenCode against the same SQLite store the plugin uses
- * (~/.local/state/unsloth-engage/recon.db), so manual invocation and
+ * (~/.local/state/unsloth-engage/engage.db), so manual invocation and
  * introspection need no live session:
  *
  *   bun run src/cli.ts delegate [--workdir <dir>] [--files a,b] <task words...>
@@ -98,6 +99,7 @@ async function main(): Promise<number> {
       await markTask(storage, state.tasks, task.id, result.failed ? "implemented" : "applied")
       log(state, `apply ${task.id} (cli): ${result.applied.length} applied`)
       await saveState(storage, state)
+      emitEvent("operator", "apply", "user", `applied ${result.applied.length} file(s): ${result.applied.join(", ")}`)
       console.log(`${result.applied.length} applied: ${result.applied.join(", ") || "none"}`)
       if (result.failed) console.log(`STOPPED at ${result.failed.path}: ${result.failed.error}`)
       return result.failed ? 1 : 0
@@ -142,6 +144,7 @@ async function main(): Promise<number> {
       if (state.steering.length > 20) state.steering = state.steering.slice(-20)
       log(state, `steering via cli: ${directive.slice(0, 80)}`)
       await saveState(storage, state)
+      emitEvent("operator", "steer", "user", directive)
       console.log(`steering recorded; binds the next delegation`)
       return 0
     }
@@ -151,6 +154,7 @@ async function main(): Promise<number> {
       if (state.feedback.length > 20) state.feedback = state.feedback.slice(-20)
       log(state, `feedback via cli on ${String(feature).slice(0, 60)}`)
       await saveState(storage, state)
+      emitEvent("operator", "feedback", "user", `${feature}: ${rest.join(" ")}`)
       console.log(`feedback recorded; binds the next delegation`)
       return 0
     }

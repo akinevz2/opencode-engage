@@ -1,0 +1,237 @@
+#!/usr/bin/env bun
+/**
+ * engage-tui: live monitor for the engage delegation engine.
+ *
+ * Two model-stream panes (ws-rarebox | ws-minifridge) laid out side by side
+ * when the window is wide, stacked when it is tall; an operator strip and a
+ * steering text-entry field at the bottom. Streams are tailed from the JSONL
+ * event log the engine writes (~/.local/state/unsloth-engage/events.jsonl).
+ */
+import { openSync, readSync, fstatSync, statSync } from "node:fs"
+import { spawn } from "node:child_process"
+import { homedir } from "node:os"
+import { join } from "node:path"
+
+interface EngageEvent {
+  ts: string
+  host: "ws-rarebox" | "ws-minifridge" | "operator"
+  kind: string
+  role: string
+  text: string
+}
+
+const eventsFile = process.env.UNSLOTH_ENGAGE_EVENTS ?? join(homedir(), ".local/state/unsloth-engage/events.jsonl")
+const REPO = process.env.UNSLOTH_ENGAGE_REPO ?? `${homedir()}/development/system/unsloth-engage`
+const POLL_MS = 300
+
+// ---- ANSI helpers ----
+const ALT = "\x1b[?1049h\x1b[?25l"
+const RESTORE = "\x1b[?1049h\x1b[?25h\x1b[?1049l\x1b[?25h"
+const CLEAR = "\x1b[2J"
+const DIM = "\x1b[2m"
+const CYAN = "\x1b[36m"
+const MAGENTA = "\x1b[35m"
+const GREEN = "\x1b[32m"
+const RED = "\x1b[31m"
+const BOLD = "\x1b[1m"
+const RESET = "\x1b[0m"
+
+function colorFor(ev: EngageEvent): string {
+  if (ev.kind === "decision") return CYAN
+  if (ev.kind === "reasoning") return DIM
+  if (ev.kind === "steer" || ev.kind === "apply") return MAGENTA
+  if (ev.kind === "error") return RED
+  if (ev.kind === "task") return BOLD
+  if (ev.kind === "note") return GREEN
+  return ""
+}
+
+function truncate(text: string, width: number): string {
+  if (text.length <= width) return text
+  return text.slice(0, Math.max(0, width - 1)) + "…"
+}
+
+// ---- event tailing (incremental offset) ----
+let offset = 0
+try {
+  offset = fstatSync(openSync(eventsFile, "a")).size
+} catch {
+  offset = 0
+}
+
+function pollEvents(): EngageEvent[] {
+  const out: EngageEvent[] = []
+  try {
+    const size = statSync(eventsFile).size
+    if (size < offset) offset = 0 // rotated/truncated
+    if (size === offset) return out
+    const fd = openSync(eventsFile, "r")
+    const buffer = Buffer.alloc(size - offset)
+    readSync(fd, buffer, 0, buffer.length, offset)
+    offset += buffer.length
+    for (const line of buffer.toString("utf8").split("\n")) {
+      if (!line.trim()) continue
+      try {
+        out.push(JSON.parse(line) as EngageEvent)
+      } catch {
+        /* partial line */
+      }
+    }
+  } catch {
+    /* file may not exist yet */
+  }
+  return out
+}
+
+// ---- state ----
+const panes: Record<string, EngageEvent[]> = {
+  "ws-rarebox": [],
+  "ws-minifridge": [],
+}
+const operatorLines: EngageEvent[] = []
+let input = ""
+
+function pushEvent(ev: EngageEvent): void {
+  if (ev.host === "operator") {
+    operatorLines.push(ev)
+    if (operatorLines.length > 100) operatorLines.shift()
+    return
+  }
+  const pane = panes[ev.host] ?? panes["ws-minifridge"]
+  pane.push(ev)
+  if (pane.length > 500) pane.splice(0, pane.length - 500)
+}
+
+// ---- rendering ----
+function drawPane(x: number, y: number, w: number, h: number, title: string, events: EngageEvent[]): void {
+  // border
+  const top = "┌" + "─".repeat(w - 2) + "┐"
+  const bottom = "└" + "─".repeat(w - 2) + "┘"
+  process.stdout.write(`\x1b[${y};${x}H${top}`)
+  process.stdout.write(`\x1b[${y + h - 1};${x}H${bottom}`)
+  const titleLine = `┤ ${truncate(title, w - 6)} ├`
+  const at = x + Math.max(1, Math.floor((w - titleLine.length) / 2))
+  process.stdout.write(`\x1b[${y};${at}H${titleLine}`)
+  // content rows
+  const innerW = w - 4
+  const rows = h - 2
+  const rendered: string[] = []
+  for (const ev of events.slice(-rows * 2)) {
+    const time = ev.ts.slice(11, 19)
+    const prefix = `${DIM}${time} ${ev.kind.slice(0, 4)}${RESET} `
+    for (const piece of String(ev.text).split("\n")) {
+      if (!piece.trim()) continue
+      rendered.push(`${prefix}${colorFor(ev)}${truncate(piece, innerW - 12)}${RESET}`)
+    }
+  }
+  const visible = rendered.slice(-rows)
+  for (let i = 0; i < rows; i++) {
+    const line = visible[i] ?? ""
+    process.stdout.write(`\x1b[${y + 1 + i};${x + 1}H ${line}` + "\x1b[K")
+  }
+}
+
+function render(): void {
+  const cols = process.stdout.columns ?? 80
+  const rows = process.stdout.rows ?? 24
+  const sideBySide = cols >= rows * 1.2
+  let out = "\x1b[H" + CLEAR
+
+  const operatorStrip = 3
+  const gridH = rows - operatorStrip - 1
+  if (sideBySide) {
+    const halfW = Math.floor(cols / 2)
+    out += drawReturn(halfW, gridH, "ws-rarebox — planner/reviewer", panes["ws-rarebox"], 1, 1)
+    out += drawReturn(cols - halfW + 1, gridH, "ws-minifridge — implementer", panes["ws-minifridge"], halfW + 1, 1)
+  } else {
+    const halfH = Math.floor(gridH / 2)
+    out += drawReturn(cols, halfH, "ws-rarebox — planner/reviewer", panes["ws-rarebox"], 1, 1)
+    out += drawReturn(cols, gridH - halfH + 1, "ws-minifridge — implementer", panes["ws-minifridge"], 1, halfH)
+  }
+
+  // operator strip + input
+  const opY = gridH + 1
+  const lastOp = operatorLines.slice(-1)[0]
+  const opText = lastOp ? `[${lastOp.kind}] ${truncate(lastOp.text, cols - 12)}` : "(no operator activity — steer below)"
+  out += `\x1b[${opY};1H${DIM}operator: ${opText}\x1b[K${RESET}`
+  out += `\x1b[${rows};1H${MAGENTA}steer>${RESET} ${input}\x1b[K\x1b[${rows};${8 + input.length}H\x1b[?25h`
+
+  process.stdout.write(out)
+}
+
+function drawReturn(w: number, h: number, title: string, events: EngageEvent[], x: number, y: number): string {
+  drawPane(x, y, w, h, title, events)
+  return ""
+}
+
+function submitSteer(): void {
+  const text = input.trim()
+  input = ""
+  if (!text) return
+  emitOperatorLocally(text)
+  const child = spawn("bun", ["run", join(REPO, "src/cli.ts"), "steer", text], {
+    cwd: REPO,
+    detached: true,
+    stdio: "ignore",
+  })
+  child.unref()
+}
+
+function emitOperatorLocally(text: string): void {
+  pushEvent({ ts: new Date().toISOString(), host: "operator", kind: "steer", role: "user", text })
+}
+
+// ---- main loop ----
+process.stdout.write(ALT)
+let running = true
+
+function shutdown(): void {
+  running = false
+  process.stdout.write(RESTORE)
+  process.exit(0)
+}
+
+try {
+  (process.stdin as unknown as { setRawMode: (b: boolean) => void }).setRawMode(true)
+} catch {
+  /* degraded: line mode */
+}
+process.stdin.on("data", (chunk: Buffer) => {
+  for (const byte of chunk) {
+    if (byte === 3 || byte === 4) {
+      shutdown()
+      return
+    }
+    if (byte === 0x0d || byte === 0x0a) {
+      submitSteer()
+      continue
+    }
+    if (byte === 0x7f || byte === 0x08) {
+      input = input.slice(0, -1)
+      continue
+    }
+    if (byte >= 0x20 && byte < 0x7f) input += String.fromCharCode(byte)
+  }
+  render()
+})
+process.on("SIGINT", shutdown)
+process.stdout.on("resize", render)
+
+let ticker: ReturnType<typeof setInterval> | undefined
+try {
+  ticker = setInterval(() => {
+    if (!running) return
+    const events = pollEvents()
+    if (events.length > 0) {
+      for (const ev of events) pushEvent(ev)
+      render()
+    }
+  }, POLL_MS)
+} finally {
+  process.on("exit", () => {
+    if (ticker) clearInterval(ticker)
+    process.stdout.write(RESTORE)
+  })
+}
+
+render()

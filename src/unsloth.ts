@@ -57,6 +57,63 @@ export async function chat(
   return content
 }
 
+/**
+ * Streaming chat: SSE deltas are forwarded to onDelta as they arrive
+ * (content and reasoning separately), the accumulated content is returned.
+ */
+export async function chatStream(
+  endpoint: Endpoint,
+  model: string,
+  messages: ChatMessage[],
+  maxTokens: number,
+  onDelta: (delta: { content?: string; reasoning?: string }) => void,
+  temperature = 0.2,
+): Promise<string> {
+  const started = Date.now()
+  const res = await fetch(`${endpoint.base}/v1/chat/completions`, {
+    method: "POST",
+    headers: headers(endpoint.key),
+    body: JSON.stringify({ model, messages, max_tokens: maxTokens, temperature, stream: true }),
+    signal: AbortSignal.timeout(CHAT_TIMEOUT_MS),
+  })
+  if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`)
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ""
+  let content = ""
+  let completionTokens = 0
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    buffer += decoder.decode(value, { stream: true })
+    const lines = buffer.split("\n")
+    buffer = lines.pop() ?? ""
+    for (const line of lines) {
+      if (!line.startsWith("data:")) continue
+      const payload = line.slice(5).trim()
+      if (!payload || payload === "[DONE]") continue
+      try {
+        const chunk = JSON.parse(payload) as {
+          choices?: { delta?: { content?: string | null; reasoning_content?: string | null } }[]
+          usage?: { completion_tokens?: number }
+        }
+        const delta = chunk.choices?.[0]?.delta
+        if (delta?.reasoning_content) onDelta({ reasoning: delta.reasoning_content })
+        if (delta?.content) {
+          content += delta.content
+          onDelta({ content: delta.content })
+        }
+        if (chunk.usage?.completion_tokens) completionTokens = chunk.usage.completion_tokens
+      } catch {
+        /* keep-alive or partial line */
+      }
+    }
+  }
+  if (!content.trim()) throw new Error("empty reply")
+  usageSink?.({ model, prompt: 0, completion: completionTokens, ms: Date.now() - started })
+  return content
+}
+
 export function extractJson<T>(text: string): T {
   const source = String(text ?? "")
   const start = source.indexOf("{")

@@ -8,7 +8,8 @@
     "./cli": "./src/cli.ts"
   },
   "bin": {
-    "unsloth-engage": "./src/cli.ts"
+    "unsloth-engage": "./src/cli.ts",
+    "engage-tui": "./src/tui.ts"
   },
   "files": [
     "src",

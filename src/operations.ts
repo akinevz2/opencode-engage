@@ -31,5 +31,6 @@ export interface TaskRecord {
   questions: string[]
   answers: { ts: string; text: string }[]
   preview: OperationPreview[]
+  review?: { verdict: string; comments: string } | null
   meta: { injected: string[]; deferred: string[]; coreTokens: number | null; finalTokens: number | null }
 }

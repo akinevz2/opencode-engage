@@ -1,5 +1,5 @@
 import type { EngageConfig } from "./config"
-import { chat, chatJson, setUsageSink, type UsageRecord } from "./unsloth"
+import { chat, chatJson, chatStream, setUsageSink, type UsageRecord } from "./unsloth"
 import { IMPLEMENTER_SYSTEM, SUMMARIZER_SYSTEM, type ImplementerOutput } from "./prompts"
 import { buildTaskMessages, type ContextStrategy } from "./context"
 import { gatherSources } from "./workspace"
@@ -8,6 +8,7 @@ import type { TaskRecord } from "./operations"
 import { saveTask, type TaskMeta } from "./tasks"
 import { log, type EngageState } from "./state"
 import type { JsonStorage } from "./state"
+import { emitEvent } from "./events"
 
 export interface DelegateInput {
   task: string
@@ -51,13 +52,28 @@ export async function runDelegate(
       sources,
     }, { strategy, systemContent })
 
-    let parsed: ImplementerOutput
+    emitEvent("ws-minifridge", "task", "user", `${input.task} (${input.workdir})`)
+    let raw: string
     try {
-      parsed = await chatJson<ImplementerOutput>(config.minifridge, state.active, messages, 10240)
+      raw = await chatStream(config.minifridge, state.active, messages, 10240, (delta) => {
+        if (delta.reasoning) emitEvent("ws-minifridge", "reasoning", "assistant", delta.reasoning)
+        if (delta.content) emitEvent("ws-minifridge", "delta", "assistant", delta.content)
+      })
     } catch (e) {
       const reason = `implementer error: ${(e as Error).message}`
       log(state, `delegate ${input.workdir}: ${reason}`)
+      emitEvent("ws-minifridge", "error", "system", reason)
       return { kind: "none", reason }
+    }
+
+    let parsed: ImplementerOutput
+    try {
+      parsed = JSON.parse(raw) as ImplementerOutput
+    } catch {
+      parsed = await chatJson<ImplementerOutput>(config.minifridge, state.active, [
+        { role: "system", content: "Repair the following into the exact JSON contract. Reply with ONLY the JSON object." },
+        { role: "user", content: raw.slice(-8000) },
+      ], 4096)
     }
 
     const operations = Array.isArray(parsed.operations) ? parsed.operations : []
@@ -68,6 +84,42 @@ export async function runDelegate(
     }
 
     const preview = await previewOperations(input.workdir, operations)
+    for (const op of operations) {
+      emitEvent("ws-minifridge", "decision", "assistant", `${op.action} ${op.path}${op.why ? ` — ${op.why}` : ""}`)
+    }
+
+    // Streamed review on the other host closes the exchange (fail-soft).
+    let review: { verdict: string; comments: string } | null = null
+    try {
+      emitEvent("ws-rarebox", "task", "user", `review ${operations.length} operation(s) for: ${input.task}`)
+      const reviewRaw = await chatStream(
+        config.rarebox,
+        config.planner,
+        [
+          {
+            role: "system",
+            content:
+              'You are the REVIEWER of delegated file operations. Judge each operation against the task: reject wrong paths, wrong actions, destructive or unrelated edits. Reply with ONLY: {"verdict":"approved"|"rejected","comments":str}',
+          },
+          { role: "user", content: JSON.stringify({ task: input.task, operations }) },
+        ],
+        3072,
+        (delta) => {
+          if (delta.reasoning) emitEvent("ws-rarebox", "reasoning", "assistant", delta.reasoning)
+          if (delta.content) emitEvent("ws-rarebox", "delta", "assistant", delta.content)
+        },
+        0.2,
+      )
+      const parsedReview = JSON.parse(reviewRaw.slice(reviewRaw.indexOf("{"), reviewRaw.lastIndexOf("}") + 1)) as {
+        verdict?: string
+        comments?: string
+      }
+      review = { verdict: String(parsedReview.verdict ?? "unknown"), comments: String(parsedReview.comments ?? "") }
+      emitEvent("ws-rarebox", "decision", "assistant", `verdict: ${review.verdict} — ${review.comments.slice(0, 300)}`)
+    } catch (e) {
+      emitEvent("ws-rarebox", "error", "system", `review unavailable: ${(e as Error).message}`)
+    }
+
     const id = `t${Date.now()}`
     const task: TaskRecord = {
       id,
@@ -81,6 +133,7 @@ export async function runDelegate(
       questions: Array.isArray(parsed.questions) ? parsed.questions.map(String) : [],
       answers: [],
       preview,
+      review,
       meta: {
         injected: meta.injected,
         deferred: meta.deferred,
@@ -101,6 +154,7 @@ export async function runDelegate(
     if (state.tasks.length > 30) state.tasks = state.tasks.slice(-30)
     state.thread.push({ role: "user", content: `Task: ${input.task} (${input.workdir})`.slice(0, THREAD_SLICE) })
     state.thread.push({ role: "assistant", content: String(parsed.summary ?? "").slice(0, THREAD_SLICE) })
+    emitEvent("ws-minifridge", "note", "system", `task ${id} ready for review — ${operations.length} op(s), preview ${preview.filter((p) => p.ok).length} ok`)
     log(state, `task ${id} by ${state.active}: ${operations.length} op(s) [ctx:${meta.finalTokens ?? "?"} injected:${meta.injected.length} deferred:${meta.deferred.length}]`)
     return { kind: "task", task }
   } finally {
