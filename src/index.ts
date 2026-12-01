@@ -482,23 +482,18 @@ export default Plugin.define({
         description: "Invoke the local delegation engine — e.g. /engage maximum resources",
         execute: async ({ sessionID, prompt, delivery }) => {
           const phrase = String(prompt.text ?? "").trim()
-          // Invoking engage implicitly begins a new project — but only when
-          // none is running: an action phrase during a live project must NOT
-          // re-run the collapse/fresh dance (it strands the working tag).
+          // /engage ALWAYS constructs a new project workspace: collapse,
+          // fresh tag, observer — the previous project's tag is set aside by
+          // the collapse and its record is superseded by the adoption below.
           const existing = await getState()
-          let note: string
-          if (!existing.project) {
-            const result = await beginProject(phrase || undefined, existing.sessionAgentWinid ?? null)
-            existing.sessionAgentWinid = result.opencode ?? existing.sessionAgentWinid
-            await adoptPrompt(existing, save, phrase)
-            await save(existing)
-            note = `A fresh project tag "${result.tag}" is live with the observer tiled beside you (merged ${result.merged} previous tag(s)).`
-          } else {
-            note = `Project "${existing.project.name}" continues on tag "${existing.project.tag}" — no re-begin. Other opencode sessions are independent: NEVER move or restash their windows; this engage workspace belongs to this session only.`
-          }
+          const result = await beginProject(phrase || undefined, existing.sessionAgentWinid ?? null)
+          existing.sessionAgentWinid = result.opencode ?? existing.sessionAgentWinid
+          existing.project = null // supersede: the adoption re-records it
+          await adoptPrompt(existing, save, phrase)
+          await save(existing)
           await c.session.prompt({
             sessionID,
-            text: `Engage phrase received: "${phrase}". ${note} Interpret the phrase for the engage engine: "maximum resources" means use the full local model rotation aggressively (both hosts), keep context budget-balanced, and minimise any remote-model dependency. Parse the request portion and act on it with the engage tools, proposing a plan first when the task is non-trivial.`,
+            text: `Engage phrase received: "${phrase}". A fresh project workspace "${result.tag}" is live with the observer tiled beside you (merged ${result.merged} previous tag(s)); the previous project's record was superseded. Other opencode sessions are independent — NEVER move or restash their windows; this engage workspace belongs to this session only. Interpret the phrase for the engage engine: "maximum resources" means use the full local model rotation aggressively (both hosts), keep context budget-balanced, and minimise any remote-model dependency. Parse the request portion and act on it with the engage tools, proposing a plan first when the task is non-trivial.`,
             delivery,
           })
         },
