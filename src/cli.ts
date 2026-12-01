@@ -17,6 +17,7 @@ import { openReconDb, seedIfEmpty, jsonStorage, type ReconDb } from "./recondb"
 import { loadState, log, normalize, saveState } from "./state"
 import { runDelegate, compactMemory } from "./delegate"
 import { applyOperations } from "./patcher"
+import { ensureMonitor } from "./monitor"
 import { getTask, markTask, saveTask } from "./tasks"
 
 function openStore(file: string): { db: ReconDb; storage: ReturnType<typeof jsonStorage> } {
@@ -123,6 +124,11 @@ async function main(): Promise<number> {
       await saveState(storage, state)
       console.log(done ? `rejected ${args[0]}` : `no task ${args[0]}`)
       return done ? 0 : 1
+    }
+    case "monitor": {
+      const result = await ensureMonitor()
+      console.log(result.detail)
+      return 0
     }
     case "compact": {
       const acted = await compactMemory(config, state)

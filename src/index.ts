@@ -3,6 +3,7 @@ import { resolveConfig, type EngageConfig, type EngageOptions } from "./config"
 import { runDelegate, compactMemory } from "./delegate"
 import { applyOperations } from "./patcher"
 import { resolveSafe } from "./patcher"
+import { ensureMonitor } from "./monitor"
 import { notifyProposal } from "./notify"
 import {
   openReconDb,
@@ -151,6 +152,16 @@ export default Plugin.define({
               .filter(Boolean)
               .join("\n\n"),
           )
+        },
+      })
+      editor.add({
+        name: "monitor",
+        description: "Spawn the live monitor TUI on the current view (or focus and re-tile an existing one): two model-stream panes plus a steering field, tiled side by side with the opencode client",
+        input: schema({}),
+        options: { namespace: "engage", codemode: true },
+        execute: async () => {
+          const result = await ensureMonitor()
+          return ok(result.detail)
         },
       })
       editor.add({
