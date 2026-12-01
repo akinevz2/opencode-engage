@@ -2,6 +2,7 @@ import type { EngageConfig } from "./config"
 import { chat, chatJson, chatStream, extractJson, setUsageSink, type UsageRecord } from "./unsloth"
 import { IMPLEMENTER_SYSTEM, SUMMARIZER_SYSTEM, type ImplementerOutput } from "./prompts"
 import { buildTaskMessages, type ContextStrategy } from "./context"
+import { emptyStat, nextModel } from "./rotation"
 import { gatherSources } from "./workspace"
 import { previewOperations } from "./patcher"
 import type { TaskRecord } from "./operations"
@@ -102,42 +103,76 @@ export async function runDelegate(
     // stream deltas COALESCE into paragraph-sized events: text accumulates
     // and flushes on line breaks (plus a size/time floor), so the monitor
     // sees paragraphs, not one token per line.
-    const implementerStream = createStreamEmitter("ws-minifridge")
-    let raw: string
-    try {
-      raw = await chatStream(config.minifridge, state.active, messages, 10240, implementerStream.onDelta)
-      implementerStream.flush()
-    } catch (e) {
-      implementerStream.flush()
-      const reason = `implementer error: ${(e as Error).message}`
-      log(state, `delegate ${input.workdir}: ${reason}`)
-      emitEvent("ws-minifridge", "error", "system", reason)
-      return { kind: "none", reason }
-    }
-
-    let parsed: ImplementerOutput
-    try {
-      parsed = extractJson<ImplementerOutput>(raw)
-    } catch {
-      try {
-        parsed = await chatJson<ImplementerOutput>(config.minifridge, state.active, [
-          { role: "system", content: "Repair the following into the exact JSON contract. Reply with ONLY the JSON object." },
-          { role: "user", content: raw.slice(-8000) },
-        ], 4096)
-      } catch (repairError) {
-        const reason = `implementer error: ${(repairError as Error).message} (raw output retained)`
-        log(state, `delegate ${input.workdir}: ${reason}`)
-        emitEvent("ws-minifridge", "error", "system", reason)
-        return { kind: "none", reason }
+    // Resilience: a model that fails to generate (empty/malformed) rotates
+    // WITHIN the pass — the next model in the ring gets one attempt before
+    // the pass gives up, so a bad node never sinks the delegation.
+    let parsed: ImplementerOutput | null = null
+    let lastError = "no attempt"
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const model = state.active
+      const implementerStream = createStreamEmitter("ws-minifridge")
+      if (attempt > 0) {
+        emitEvent("ws-minifridge", "note", "system", `retrying with ${model} (attempt ${attempt + 1})`)
       }
+      let raw: string | null = null
+      try {
+        raw = await chatStream(config.minifridge, model, messages, 10240, implementerStream.onDelta)
+        implementerStream.flush()
+      } catch (e) {
+        implementerStream.flush()
+        lastError = `implementer ${model} error: ${(e as Error).message}`
+        emitEvent("ws-minifridge", "error", "system", lastError)
+      }
+      if (raw != null) {
+        try {
+          const attemptOutput = extractJson<ImplementerOutput>(raw)
+          const ops = Array.isArray(attemptOutput.operations) ? attemptOutput.operations : []
+          if (ops.length > 0 || attemptOutput.questions?.length) {
+            parsed = attemptOutput
+            break
+          }
+          lastError = `implementer ${model}: malformed implementation shape (no operations/questions)`
+        } catch {
+          // fenced/truncated JSON: try the network repair within the attempt
+          try {
+            const repaired = extractJson<ImplementerOutput>(
+              await chat(config.minifridge, model, [
+                { role: "system", content: "Repair the following into the exact JSON contract. Reply with ONLY the JSON object." },
+                { role: "user", content: raw.slice(-8000) },
+              ], 4096),
+            )
+            const ops = Array.isArray(repaired.operations) ? repaired.operations : []
+            if (ops.length > 0 || repaired.questions?.length) {
+              parsed = repaired
+              break
+            }
+            lastError = `implementer ${model}: malformed implementation shape (no operations/questions)`
+          } catch (repairError) {
+            lastError = `implementer ${model} error: ${(repairError as Error).message} (raw output retained)`
+          }
+        }
+      }
+      // rotate within the pass
+      const stat = state.stats[model] ?? emptyStat()
+      stat.fails++
+      stat.recent.push(0)
+      if (stat.recent.length > 6) stat.recent = stat.recent.slice(-6)
+      state.stats[model] = stat
+      const next = nextModel(state.rotation, model)
+      if (next === model) {
+        log(state, `delegate ${input.workdir}: single-model rotation ring, cannot retry`)
+        break
+      }
+      log(state, `delegate ${input.workdir}: ${lastError} -> rotating to ${next} within the pass`)
+      state.active = next
+    }
+    if (!parsed) {
+      const reason = `no implementation: ${lastError}`
+      log(state, `delegate ${input.workdir}: ${reason}`)
+      return { kind: "none", reason }
     }
 
     const operations = Array.isArray(parsed.operations) ? parsed.operations : []
-    if (operations.length === 0 && !(parsed.questions?.length)) {
-      const reason = "malformed implementation shape (no operations/questions)"
-      log(state, `delegate ${input.workdir}: ${reason}`)
-      return { kind: "none", reason }
-    }
 
     const preview = await previewOperations(input.workdir, operations)
     for (const op of operations) {

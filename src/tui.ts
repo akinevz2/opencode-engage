@@ -11,6 +11,7 @@ import { openSync, readSync, fstatSync, statSync } from "node:fs"
 import { spawn } from "node:child_process"
 import { homedir } from "node:os"
 import { join } from "node:path"
+import { emitEvent } from "./events"
 
 interface EngageEvent {
   ts: string
@@ -149,12 +150,12 @@ function render(): void {
   const gridH = rows - operatorStrip - 1
   if (sideBySide) {
     const halfW = Math.floor(cols / 2)
-    drawPane(halfW, gridH, plannerTitle, panes["ws-rarebox"], 1, 1, parts)
-    drawPane(cols - halfW + 1, gridH, implementerTitle, panes["ws-minifridge"], halfW + 1, 1, parts)
+    drawPane(halfW, gridH, plannerTitle, panes["ws-rarebox"], 1, 1, parts, false)
+    drawPane(cols - halfW + 1, gridH, implementerTitle, panes["ws-minifridge"], halfW + 1, 1, parts, false)
   } else {
     const halfH = Math.floor(gridH / 2)
-    drawPane(cols, halfH, plannerTitle, panes["ws-rarebox"], 1, 1, parts)
-    drawPane(cols, gridH - halfH + 1, implementerTitle, panes["ws-minifridge"], 1, halfH, parts)
+    drawPane(cols, halfH, plannerTitle, panes["ws-rarebox"], 1, 1, parts, true)
+    drawPane(cols, gridH - halfH + 1, implementerTitle, panes["ws-minifridge"], 1, halfH, parts, true)
   }
 
   // operator strip + input
@@ -171,6 +172,30 @@ function render(): void {
   }
 }
 
+interface PaneLine {
+  ts?: string
+  text: string
+}
+
+function paneLines(events: EngageEvent[], innerW: number): PaneLine[] {
+  const lines: PaneLine[] = []
+  let prevKind: string | null = null
+  const GUTTER = 11
+  for (const ev of events.slice(-300)) {
+    if (ev.kind !== prevKind) {
+      lines.push({ text: `${DIM}------ ${ev.kind} ------${RESET}` })
+      prevKind = ev.kind
+    }
+    const color = colorFor(ev)
+    const wrapped = wrapText(ev.text, Math.max(16, innerW - GUTTER))
+    wrapped.forEach((line, i) => {
+      if (i === 0) lines.push({ ts: ev.ts.slice(11, 19), text: `${color}${line}${RESET}` })
+      else lines.push({ text: `${color}${line}${RESET}` })
+    })
+  }
+  return lines
+}
+
 function drawPane(
   w: number,
   h: number,
@@ -179,6 +204,7 @@ function drawPane(
   x: number,
   y: number,
   out: string[],
+  sharedGutter: boolean,
 ): void {
   // border
   const top = "┌" + "─".repeat(w - 2) + "┐"
@@ -188,32 +214,25 @@ function drawPane(
   const titleLine = `┤ ${truncate(title, w - 6)} ├`
   const at = x + Math.max(1, Math.floor((w - titleLine.length) / 2))
   out.push(`\x1b[${y};${at}H${titleLine}`)
-  // content rows: each event is a paragraph — a single leftmost-gutter
-  // timestamp on its first line, kind delimiters between paragraphs, and
-  // word-wrapped lines (code keeps its indentation, long tokens break)
+  // content rows: each event is a paragraph with word-wrapped lines.
+  // stacked layout: ONE shared gutter column runs down the left edge of the
+  // whole TUI — a timestamp only on a paragraph's first row, saving space.
+  // side-by-side layout: per-pane inline timestamps (the gutter cannot be
+  // shared across columns).
   const GUTTER = 11
-  const innerW = w - 4
+  const innerW = sharedGutter ? w - 14 : w - 4
   const rows = h - 2
-  const rendered: string[] = []
-  let prevKind: string | null = null
-  for (const ev of events.slice(-rows * 3)) {
-    if (ev.kind !== prevKind) {
-      rendered.push(`${DIM}------ ${ev.kind} ------${RESET}`)
-      prevKind = ev.kind
-    }
-    const color = colorFor(ev)
-    const wrapped = wrapText(ev.text, Math.max(16, innerW - GUTTER))
-    wrapped.forEach((line, i) => {
-      if (i === 0) {
-        rendered.push(`[${ev.ts.slice(11, 19)}] ${color}${line}${RESET}`)
-      } else {
-        rendered.push(`${" ".repeat(GUTTER)}${color}${line}${RESET}`)
-      }
-    })
-  }
-  const visible = rendered.slice(-rows)
+  const lines = paneLines(events, Math.max(16, innerW - GUTTER + (sharedGutter ? 0 : 0)))
+  const visible = lines.slice(-rows)
   for (let i = 0; i < rows; i++) {
-    out.push(`\x1b[${y + 1 + i};${x + 1}H ${visible[i] ?? ""}\x1b[K`)
+    const line = visible[i] ?? { text: "" }
+    if (sharedGutter) {
+      const cell = line.ts ? `[${line.ts}]` : " ".repeat(10)
+      out.push(`\x1b[${y + 1 + i};${x + 1}H│${DIM}${cell}${RESET}│ ${line.text}\x1b[K\x1b[${y + 1 + i};${x + w - 1}H│`)
+    } else {
+      const ts = line.ts ? `[${line.ts}] ` : " ".repeat(GUTTER)
+      out.push(`\x1b[${y + 1 + i};${x + 1}H ${ts}${line.text}\x1b[K`)
+    }
   }
 }
 
@@ -336,6 +355,7 @@ function watchFocus(): void {
   } catch {
     return
   }
+  repairCompanion()
   if (tag === lastFocusTag) return
   lastFocusTag = tag
   if (tag !== PROJECT_TAG && notifFile === null) {
@@ -344,6 +364,93 @@ function watchFocus(): void {
     if (notifFile !== null) dismissPausedNotification()
     notifFile = null
   }
+}
+
+// ---- companion self-repair ----
+// the companion must stay on its project tag; if accidentally moved off, it
+// is set back (the operator's view is restored afterwards)
+let ownWinid: string | null = null
+let ownRepairTag: string | null = null
+
+function parentOf(pid: number): number | null {
+  try {
+    const stat = require("node:fs").readFileSync(`/proc/${pid}/stat`, "utf8")
+    return Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1])
+  } catch {
+    return null
+  }
+}
+
+function clientWithPid(pid: number): string | null {
+  try {
+    const { execFileSync } = require("node:child_process") as typeof import("node:child_process")
+    for (let i = 1; i <= 12; i++) {
+      const name = execFileSync("herbstclient", ["attr", `tags.${i}.name`], { encoding: "utf8", timeout: 2000 }).trim()
+      if (!name) break
+      const dump = execFileSync("herbstclient", ["dump", name], { encoding: "utf8", timeout: 2000 })
+      for (const w of dump.match(/0x[0-9a-f]+/g) ?? []) {
+        if (execFileSync("herbstclient", ["attr", `clients.${w}.pid`], { encoding: "utf8", timeout: 2000 }).trim() === String(pid)) {
+          return w
+        }
+      }
+    }
+  } catch {
+    /* fall through */
+  }
+  return null
+}
+
+function discoverOwnWinid(): string | null {
+  // the client pid belongs to alacritty; walk up the process tree until a
+  // hlwm client matches
+  let pid = process.pid
+  for (let hop = 0; hop < 4; hop++) {
+    const found = clientWithPid(pid)
+    if (found) return found
+    const parent = parentOf(pid)
+    if (!parent) return null
+    pid = parent
+  }
+  return null
+}
+
+function repairCompanion(): void {
+  if (!ownWinid) ownWinid = discoverOwnWinid()
+  if (!ownWinid) return
+  const myTag = (() => {
+    try {
+      const { execFileSync } = require("node:child_process") as typeof import("node:child_process")
+      return execFileSync("herbstclient", ["attr", `clients.${ownWinid}.tag`], { encoding: "utf8", timeout: 2000 }).trim()
+    } catch {
+      return null
+    }
+  })()
+  if (myTag === PROJECT_TAG) {
+    ownRepairTag = null
+    return
+  }
+  if (!myTag || ownRepairTag === myTag) return // already attempted for this placement
+  ownRepairTag = myTag
+  const prevView = (() => {
+    try {
+      const { execFileSync } = require("node:child_process") as typeof import("node:child_process")
+      return execFileSync("herbstclient", ["attr", "tags.focus.name"], { encoding: "utf8", timeout: 2000 }).trim()
+    } catch {
+      return null
+    }
+  })()
+  const run = (args: string[]): void => {
+    try {
+      const { execFileSync } = require("node:child_process") as typeof import("node:child_process")
+      execFileSync("herbstclient", args, { timeout: 2000, stdio: "ignore" })
+    } catch {
+      /* best-effort */
+    }
+  }
+  run(["use", PROJECT_TAG])
+  run(["bring", ownWinid])
+  if (prevView && prevView !== PROJECT_TAG) run(["use", prevView])
+  emitEvent("operator", "note", "system", `companion self-repair: moved back to ${PROJECT_TAG} (was on ${myTag})`)
 }
 
 function shutdown(): void {
