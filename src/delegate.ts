@@ -22,6 +22,52 @@ export type DelegateOutcome =
 
 const THREAD_SLICE = 1500
 
+/** Coalesces stream deltas into paragraph-sized events (flush on line
+ * breaks, plus a size/time floor) — the monitor renders paragraphs, not
+ * one token per line. */
+function createStreamEmitter(host: "ws-rarebox" | "ws-minifridge"): {
+  onDelta: (delta: { content?: string; reasoning?: string }) => void
+  flush: () => void
+} {
+  let content = ""
+  let reasoning = ""
+  let lastFlush = Date.now()
+  const flush = (force = false): void => {
+    const now = Date.now()
+    const big = content.length + reasoning.length > 400
+    const stale = now - lastFlush > 900
+    if (reasoning && (force || big || stale)) {
+      emitEvent(host, "reasoning", "assistant", reasoning)
+      reasoning = ""
+    }
+    if (content && (force || big || stale)) {
+      emitEvent(host, "delta", "assistant", content)
+      content = ""
+    }
+    if (force || big || stale) lastFlush = now
+  }
+  return {
+    flush: () => flush(true),
+    onDelta: (delta) => {
+      if (delta.reasoning) {
+        reasoning += delta.reasoning
+        if (reasoning.endsWith("\n")) {
+          flush(true)
+          return
+        }
+      }
+      if (delta.content) {
+        content += delta.content
+        if (content.includes("\n")) {
+          flush(true)
+          return
+        }
+      }
+      flush()
+    },
+  }
+}
+
 /**
  * Delegates one implementation task to the local implementer model with
  * budget-balanced context (workspace recon -> relevance ranking -> gated
@@ -56,39 +102,13 @@ export async function runDelegate(
     // stream deltas COALESCE into paragraph-sized events: text accumulates
     // and flushes on line breaks (plus a size/time floor), so the monitor
     // sees paragraphs, not one token per line.
-    let contentBuffer = ""
-    let reasoningBuffer = ""
-    let lastFlush = Date.now()
-    const flushBuffers = (force = false): void => {
-      const now = Date.now()
-      const big = contentBuffer.length + reasoningBuffer.length > 400
-      const stale = now - lastFlush > 900
-      if (reasoningBuffer && (force || big || stale)) {
-        emitEvent("ws-minifridge", "reasoning", "assistant", reasoningBuffer)
-        reasoningBuffer = ""
-      }
-      if (contentBuffer && (force || big || stale)) {
-        emitEvent("ws-minifridge", "delta", "assistant", contentBuffer)
-        contentBuffer = ""
-      }
-      if (force || big || stale) lastFlush = now
-    }
+    const implementerStream = createStreamEmitter("ws-minifridge")
     let raw: string
     try {
-      raw = await chatStream(config.minifridge, state.active, messages, 10240, (delta) => {
-        if (delta.reasoning) {
-          reasoningBuffer += delta.reasoning
-          if (reasoningBuffer.endsWith("\n")) flushBuffers(true)
-        }
-        if (delta.content) {
-          contentBuffer += delta.content
-          if (contentBuffer.includes("\n")) flushBuffers(true)
-        }
-        flushBuffers()
-      })
-      flushBuffers(true)
+      raw = await chatStream(config.minifridge, state.active, messages, 10240, implementerStream.onDelta)
+      implementerStream.flush()
     } catch (e) {
-      flushBuffers(true)
+      implementerStream.flush()
       const reason = `implementer error: ${(e as Error).message}`
       log(state, `delegate ${input.workdir}: ${reason}`)
       emitEvent("ws-minifridge", "error", "system", reason)
@@ -128,6 +148,7 @@ export async function runDelegate(
     let review: { verdict: string; comments: string } | null = null
     try {
       emitEvent("ws-rarebox", "task", "user", `review ${operations.length} operation(s) for: ${input.task}`)
+      const reviewStream = createStreamEmitter("ws-rarebox")
       const reviewRaw = await chatStream(
         config.rarebox,
         config.planner,
@@ -140,10 +161,7 @@ export async function runDelegate(
           { role: "user", content: JSON.stringify({ task: input.task, operations }) },
         ],
         3072,
-        (delta) => {
-          if (delta.reasoning) emitEvent("ws-rarebox", "reasoning", "assistant", delta.reasoning)
-          if (delta.content) emitEvent("ws-rarebox", "delta", "assistant", delta.content)
-        },
+        reviewStream.onDelta,
         0.2,
       )
       const parsedReview = JSON.parse(reviewRaw.slice(reviewRaw.indexOf("{"), reviewRaw.lastIndexOf("}") + 1)) as {
