@@ -1,104 +1,122 @@
 import { describe, expect, test } from "bun:test"
-import { buildImplementerMessages, scoreObservation, rankObservations } from "../src/context"
+import { buildTaskMessages, scoreSource, rankSources } from "../src/context"
+import { operatorContext } from "../src/delegate"
 import type { ChatMessage } from "../src/unsloth"
-import type { Plan } from "../src/governor"
-import type { ReconBundle } from "../src/recon"
 import { emptyState, normalize, type TandemState } from "../src/state"
 import type { TandemConfig } from "../src/config"
 
-const plan: Plan = {
-  target: "ws-rarebox",
-  title: "Tune vram budget",
-  description: "Check the vram budget setting for the inference host",
-  steps: ["read vram-budget", "set vram-budget"],
-}
+const task = "add a reload button to the polybar config"
 
-function bundle(paths: string[]): ReconBundle {
+function config(): TandemConfig {
   return {
-    target: "ws-rarebox",
-    at: "t",
-    observations: paths.map((path) => ({ path, status: 200, snippet: "x".repeat(2000) })),
-    failed: [],
+    rarebox: { base: "http://x", key: "k" },
+    minifridge: { base: "http://x", key: "k" },
+    planner: "p",
+    rotation: ["m"],
+    summarizer: "m",
+    maxSeqLength: 16384,
+    reasoningBudget: 3072,
+    schedule: { enabled: false, intervalMinutes: 120 },
+    maxPendingProposals: 3,
+    stateThreadLimit: 12,
+    reconDbPath: ":memory:",
+    contextStrategy: "budget",
   }
 }
 
-function fakeCounter(perMessage: (messages: ChatMessage[]) => number) {
-  return { measure: async (messages: ChatMessage[]) => perMessage(messages) }
+function sources(n: number): { path: string; snippet: string }[] {
+  return Array.from({ length: n }, (_, i) => ({
+    path: `/src/file-${i}.ts`,
+    snippet: "y".repeat(2000),
+  }))
 }
-
-const config = {
-  rarebox: { base: "http://x", key: "k" },
-  minifridge: { base: "http://x", key: "k" },
-  planner: "p",
-  rotation: ["m"],
-  summarizer: "m",
-  maxSeqLength: 16384,
-  reasoningBudget: 3072,
-  schedule: { enabled: false, intervalMinutes: 120 },
-  maxPendingProposals: 3,
-  stateThreadLimit: 12,
-  reconDbPath: ":memory:",
-  contextStrategy: "frontload" as const,
-} as TandemConfig
 
 function stateWithThread(n: number): TandemState {
-  const state = normalize({ ...emptyState(), thread: Array.from({ length: n }, (_, i) => ({ role: "user" as const, content: `msg ${i} ${"y".repeat(1500)}` })) }, ["m"], 12)
-  return state
+  return normalize(
+    {
+      ...emptyState(),
+      thread: Array.from({ length: n }, (_, i) => ({
+        role: i % 2 ? ("assistant" as const) : ("user" as const),
+        content: `msg ${i} ${"z".repeat(1500)}`,
+      })),
+    },
+    ["m"],
+    12,
+  )
 }
 
-describe("relevance ranking", () => {
-  test("observations sharing plan tokens rank first", () => {
-    const ranked = rankObservations("tune vram budget", [
-      bundle(["/api/settings/vram-budget", "/api/settings/upload-limit"]),
+const charCounter = async (messages: ChatMessage[]) =>
+  messages.reduce((n, m) => n + Math.ceil(m.content.length / 3.5), 0)
+
+describe("source relevance", () => {
+  test("paths sharing task tokens rank first", () => {
+    const ranked = rankSources(task, [
+      { path: "/src/polybar-config.ini", snippet: "s" },
+      { path: "/src/unrelated.txt", snippet: "s" },
     ])
-    expect(ranked[0].path).toBe("/api/settings/vram-budget")
-    expect(scoreObservation("tune vram budget", "/api/settings/vram-budget")).toBeGreaterThan(
-      scoreObservation("tune vram budget", "/api/settings/upload-limit"),
+    expect(ranked[0].path).toBe("/src/polybar-config.ini")
+    expect(scoreSource(task, "/src/polybar-config.ini")).toBeGreaterThan(
+      scoreSource(task, "/src/unrelated.txt"),
     )
   })
 })
 
-describe("frontload strategy (pre-feature behavior)", () => {
-  test("inlines the full thread and a 12-observation cap", async () => {
+describe("budget-gated task payload", () => {
+  test("core stays minimal; tight budget defers backlog", async () => {
+    const state = stateWithThread(8)
+    const { messages, meta } = await buildTaskMessages(
+      config(),
+      state,
+      { task, workdir: "/repo", sources: sources(20) },
+      { strategy: "budget", systemContent: "SYS", measure: charCounter, budgetFraction: 0.02, outputBuffer: 100, windowTokens: 16384 },
+    )
+    expect(meta.strategy).toBe("budget")
+    expect(meta.coreTokens).not.toBeNull()
+    expect(messages.filter((m) => m.role !== "system").length).toBeLessThanOrEqual(3)
+    expect(meta.deferred.length).toBeGreaterThan(0)
+  })
+  test("generous budget augments thread backlog and sources", async () => {
+    const state = stateWithThread(8)
+    const { messages, meta } = await buildTaskMessages(
+      config(),
+      state,
+      { task, workdir: "/repo", sources: sources(20) },
+      { strategy: "budget", systemContent: "SYS", measure: charCounter, budgetFraction: 0.95, outputBuffer: 100, windowTokens: 16384 },
+    )
+    expect(meta.injected.some((i) => i.startsWith("thread +"))).toBe(true)
+    expect(meta.injected.some((i) => i.startsWith("sources +"))).toBe(true)
+    const payload = JSON.parse(messages[messages.length - 1].content)
+    expect(payload.sources.length).toBeGreaterThan(10)
+  })
+  test("frontload keeps the pre-feature behavior available", async () => {
     const state = stateWithThread(6)
-    const { messages, meta } = await buildImplementerMessages(config, state, plan, [bundle(["/api/settings/vram-budget"])], {
-      strategy: "frontload",
-      measure: async (messages) => messages.reduce((n, m) => n + Math.ceil(m.content.length / 3.5), 0),
-    })
+    const { messages, meta } = await buildTaskMessages(
+      config(),
+      state,
+      { task, workdir: "/repo", sources: sources(30) },
+      { strategy: "frontload", systemContent: "SYS", measure: charCounter },
+    )
     expect(meta.strategy).toBe("frontload")
     expect(messages.filter((m) => m.role !== "system").length).toBeGreaterThanOrEqual(6)
-    const payload = JSON.parse(messages[messages.length - 1].content)
-    expect(payload.observations.length).toBe(1)
+    expect(JSON.parse(messages[messages.length - 1].content).sources.length).toBe(24)
   })
 })
 
-describe("budget strategy (lazy augmentation)", () => {
-  test("core payload stays minimal; deferred blocks recorded when the budget is tight", async () => {
-    const state = stateWithThread(8)
-    // tiny budget: everything beyond the core must be deferred, not inlined
-    const { messages, meta } = await buildImplementerMessages(config, state, plan, [bundle(Array.from({ length: 20 }, (_, i) => `/api/settings/setting-${i}`))], {
-      strategy: "budget",
-      budgetFraction: 0.02,
-      outputBuffer: 100,
-      measure: async (messages) => messages.reduce((n, m) => n + Math.ceil(m.content.length / 3.5), 0),
-    })
-    expect(meta.strategy).toBe("budget")
-    expect(meta.coreTokens).not.toBeNull()
-    const nonSystem = messages.filter((m) => m.role !== "system")
-    expect(nonSystem.length).toBeLessThanOrEqual(3) // system excluded: last-2 thread + task
-    expect(meta.deferred.length).toBeGreaterThan(0)
-  })
-  test("generous budget augments: backlog thread and observations get injected", async () => {
-    const state = stateWithThread(8)
-    const { messages, meta } = await buildImplementerMessages(config, state, plan, [bundle(Array.from({ length: 20 }, (_, i) => `/api/settings/setting-${i}`))], {
-      strategy: "budget",
-      budgetFraction: 0.95,
-      outputBuffer: 100,
-      measure: async (messages) => messages.reduce((n, m) => n + Math.ceil(m.content.length / 3.5), 0),
-    })
-    expect(meta.injected.some((i) => i.startsWith("thread +"))).toBe(true)
-    expect(meta.injected.some((i) => i.startsWith("observations +"))).toBe(true)
-    const payload = JSON.parse(messages[messages.length - 1].content)
-    expect(payload.observations.length).toBeGreaterThan(8)
+describe("operator context contract", () => {
+  test("invariants, steering and feedback bind every delegation", () => {
+    const state = normalize(
+      {
+        ...emptyState(),
+        spec: { invariants: ["no destructive deletes"] },
+        steering: [{ ts: "t", directive: "prefer read-only work" }],
+        feedback: [{ ts: "t", feature: "menus", note: "keep them snappy" }],
+      },
+      ["m"],
+      12,
+    )
+    const context = operatorContext(state)
+    expect(context).toContain("no destructive deletes")
+    expect(context).toContain("prefer read-only work")
+    expect(context).toContain("keep them snappy")
   })
 })
