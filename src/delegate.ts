@@ -53,13 +53,42 @@ export async function runDelegate(
     }, { strategy, systemContent })
 
     emitEvent("ws-minifridge", "task", "user", `${input.task} (${input.workdir})`)
+    // stream deltas COALESCE into paragraph-sized events: text accumulates
+    // and flushes on line breaks (plus a size/time floor), so the monitor
+    // sees paragraphs, not one token per line.
+    let contentBuffer = ""
+    let reasoningBuffer = ""
+    let lastFlush = Date.now()
+    const flushBuffers = (force = false): void => {
+      const now = Date.now()
+      const big = contentBuffer.length + reasoningBuffer.length > 400
+      const stale = now - lastFlush > 900
+      if (reasoningBuffer && (force || big || stale)) {
+        emitEvent("ws-minifridge", "reasoning", "assistant", reasoningBuffer)
+        reasoningBuffer = ""
+      }
+      if (contentBuffer && (force || big || stale)) {
+        emitEvent("ws-minifridge", "delta", "assistant", contentBuffer)
+        contentBuffer = ""
+      }
+      if (force || big || stale) lastFlush = now
+    }
     let raw: string
     try {
       raw = await chatStream(config.minifridge, state.active, messages, 10240, (delta) => {
-        if (delta.reasoning) emitEvent("ws-minifridge", "reasoning", "assistant", delta.reasoning)
-        if (delta.content) emitEvent("ws-minifridge", "delta", "assistant", delta.content)
+        if (delta.reasoning) {
+          reasoningBuffer += delta.reasoning
+          if (reasoningBuffer.endsWith("\n")) flushBuffers(true)
+        }
+        if (delta.content) {
+          contentBuffer += delta.content
+          if (contentBuffer.includes("\n")) flushBuffers(true)
+        }
+        flushBuffers()
       })
+      flushBuffers(true)
     } catch (e) {
+      flushBuffers(true)
       const reason = `implementer error: ${(e as Error).message}`
       log(state, `delegate ${input.workdir}: ${reason}`)
       emitEvent("ws-minifridge", "error", "system", reason)

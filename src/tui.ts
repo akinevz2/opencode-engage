@@ -112,7 +112,7 @@ let lastGeometry = ""
 function render(): void {
   const cols = process.stdout.columns ?? 80
   const rows = process.stdout.rows ?? 24
-  const sideBySide = cols >= rows * 1.2
+  const sideBySide = cols >= rows * 2
   const geometry = `${cols}x${rows}`
   const parts: string[] = []
 
