@@ -13,8 +13,8 @@ export interface EngageEvent {
 
 export function eventsPath(): string {
   return (
-    process.env.UNSLOTH_ENGAGE_EVENTS ??
-    `${process.env.HOME}/.local/state/unsloth-engage/events.jsonl`
+    process.env.OPENCODE_ENGAGE_EVENTS ??
+    `${process.env.HOME}/.local/state/opencode-engage/events.jsonl`
   )
 }
 

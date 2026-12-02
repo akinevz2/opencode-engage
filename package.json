@@ -1,14 +1,14 @@
 {
-  "name": "opencode-unsloth-engage",
+  "name": "opencode-engage",
   "version": "0.1.0",
-  "description": "Unsloth engage hardening pipeline: GLM-4.7-Flash plans, a rotating minifridge model implements, GLM reviews — as an OpenCode plugin",
+  "description": "OpenCode engage hardening pipeline: GLM-4.7-Flash plans, a rotating minifridge model implements, GLM reviews — as an OpenCode plugin",
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
     "./cli": "./src/cli.ts"
   },
   "bin": {
-    "unsloth-engage": "./src/cli.ts",
+    "opencode-engage": "./src/cli.ts",
     "engage-tui": "./src/tui.ts"
   },
   "files": [

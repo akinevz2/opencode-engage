@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from "node:fs"
 
 const NOTIF_DIR = "/tmp/opencode/notifications"
 const CHAT_WIN = `${NOTIF_DIR}/chat-winid`
-const MONITOR_FILE = `${process.env.HOME}/.local/state/unsloth-engage/monitor.json`
+const MONITOR_FILE = `${process.env.HOME}/.local/state/opencode-engage/monitor.json`
 
 interface MonitorRecord {
   pid: number
@@ -42,8 +42,8 @@ export function notifyProposal(title: string, body: string): void {
     }
     const chatWin = existsSync(CHAT_WIN) ? readFileSync(CHAT_WIN, "utf8").trim() : ""
     const script = chatWin
-      ? `dunstify -t 0 --action="back_chat,Back to opencode chat" ${shellQuote(`unsloth-engage: ${title}`)} ${shellQuote(body)}; herbstclient jumpto ${shellQuote(chatWin)} 2>/dev/null`
-      : `dunstify -t 0 ${shellQuote(`unsloth-engage: ${title}`)} ${shellQuote(body)}`
+      ? `dunstify -t 0 --action="back_chat,Back to opencode chat" ${shellQuote(`opencode-engage: ${title}`)} ${shellQuote(body)}; herbstclient jumpto ${shellQuote(chatWin)} 2>/dev/null`
+      : `dunstify -t 0 ${shellQuote(`opencode-engage: ${title}`)} ${shellQuote(body)}`
     spawn("bash", ["-c", script], { detached: true, stdio: "ignore" }).unref()
   } catch {
     /* notifications are best-effort */

@@ -1,10 +1,10 @@
 #!/usr/bin/env bun
 import { emitEvent } from "./events"
 /**
- * Standalone CLI for the unsloth engage delegation engine.
+ * Standalone CLI for the opencode engage delegation engine.
  *
  * Runs outside OpenCode against the same SQLite store the plugin uses
- * (~/.local/state/unsloth-engage/engage.db), so manual invocation and
+ * (~/.local/state/opencode-engage/engage.db), so manual invocation and
  * introspection need no live session:
  *
  *   bun run src/cli.ts delegate [--workdir <dir>] [--files a,b] <task words...>
@@ -39,8 +39,8 @@ function usage(): string {
 
 async function main(): Promise<number> {
   const [verb, ...args] = process.argv.slice(2)
-  const options: EngageOptions = process.env.UNSLOTH_ENGAGE_OPTIONS
-    ? JSON.parse(process.env.UNSLOTH_ENGAGE_OPTIONS)
+  const options: EngageOptions = process.env.OPENCODE_ENGAGE_OPTIONS
+    ? JSON.parse(process.env.OPENCODE_ENGAGE_OPTIONS)
     : {}
   let config
   try {
@@ -55,7 +55,7 @@ async function main(): Promise<number> {
 
   switch (verb ?? "status") {
     case "delegate": {
-      let workdir = process.env.UNSLOTH_ENGAGE_WORKDIR || process.env.HOME || "."
+      let workdir = process.env.OPENCODE_ENGAGE_WORKDIR || process.env.HOME || "."
       let files: string[] | undefined
       const words: string[] = []
       for (let i = 0; i < args.length; i++) {

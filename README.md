@@ -1,4 +1,4 @@
-# opencode-unsloth-engage
+# opencode-engage
 
 Standalone OpenCode plugin: **local-compute development delegation**. The main
 session plans and reviews; local models implement file changes with
@@ -34,11 +34,11 @@ Add to `opencode.json(c)`:
 {
   "plugins": [
     {
-      "package": "opencode-unsloth-engage",
+      "package": "opencode-engage",
       "options": {
         "rarebox": { "baseURL": "http://ws-rarebox:11434", "apiKeyEnv": "RAREBOX_API_KEY" },
         "minifridge": { "baseURL": "http://192.168.137.25:11434", "tokenFile": "~/token.ws-minifridge" },
-        "engageDbPath": "~/.local/state/unsloth-engage/recon.db",
+        "engageDbPath": "~/.local/state/opencode-engage/recon.db",
         "schedule": { "enabled": false }
       }
     }
@@ -67,7 +67,7 @@ The `/engage <phrase>` command forwards the phrase to the session — e.g.
 ## Manual invocation and introspection (no OpenCode required)
 
 All durable state lives in one SQLite file (default
-`~/.local/state/unsloth-engage/recon.db`). The CLI shares that store with the
+`~/.local/state/opencode-engage/recon.db`). The CLI shares that store with the
 plugin:
 
 ```sh

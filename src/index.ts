@@ -92,7 +92,7 @@ function ok(content: string) {
 }
 
 export default Plugin.define({
-  id: "unsloth-engage",
+  id: "opencode-engage",
   async setup(ctx) {
     const c = ctx as unknown as EngageCtx
     let config: EngageConfig | null = null
@@ -371,13 +371,13 @@ export default Plugin.define({
             notifyProposal(`task ${id} applied`, `${result.applied.length} file(s) changed in ${task.workdir}`)
             try {
               if (!state.sessionId) {
-                const created = await c.session.create({ title: "unsloth-engage" })
+                const created = await c.session.create({ title: "opencode-engage" })
                 state.sessionId = created?.id
               }
               if (state.sessionId) {
                 await c.session.synthetic({
                   sessionID: state.sessionId,
-                  text: `unsloth-engage: task ${id} applied — ${result.applied.length} file(s) in ${task.workdir}`,
+                  text: `opencode-engage: task ${id} applied — ${result.applied.length} file(s) in ${task.workdir}`,
                 })
               }
             } catch {

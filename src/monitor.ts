@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { emitEvent } from "./events"
 
 const STATE_DIR = () =>
-  process.env.UNSLOTH_ENGAGE_STATE_DIR ?? `${homedir()}/.local/state/unsloth-engage`
+  process.env.OPENCODE_ENGAGE_STATE_DIR ?? `${homedir()}/.local/state/opencode-engage`
 
 /** The running project's name, from the shared SQLite store (null when none). */
 export function projectName(): string | null {

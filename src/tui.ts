@@ -5,7 +5,7 @@
  * Two model-stream panes (ws-rarebox | ws-minifridge) laid out side by side
  * when the window is wide, stacked when it is tall; an operator strip and a
  * steering text-entry field at the bottom. Streams are tailed from the JSONL
- * event log the engine writes (~/.local/state/unsloth-engage/events.jsonl).
+ * event log the engine writes (~/.local/state/opencode-engage/events.jsonl).
  */
 import { openSync, readSync, fstatSync, statSync } from "node:fs"
 import { spawn } from "node:child_process"
@@ -23,8 +23,8 @@ interface EngageEvent {
 
 const projectName = process.argv[2] ?? ""
 const PROJECT_TAG = (projectName || "engage").toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 1).slice(0, 2).join("-").slice(0, 40) || "engage"
-const eventsFile = process.env.UNSLOTH_ENGAGE_EVENTS ?? join(homedir(), ".local/state/unsloth-engage/events.jsonl")
-const REPO = process.env.UNSLOTH_ENGAGE_REPO ?? `${homedir()}/development/system/unsloth-engage`
+const eventsFile = process.env.OPENCODE_ENGAGE_EVENTS ?? join(homedir(), ".local/state/opencode-engage/events.jsonl")
+const REPO = process.env.OPENCODE_ENGAGE_REPO ?? `${homedir()}/development/system/opencode-engage`
 const POLL_MS = 300
 const FOCUS_POLL_MS = 800
 
@@ -112,7 +112,7 @@ let plannerTitle = "ws-rarebox — planner/reviewer"
 let implementerTitle = "ws-minifridge — implementer"
 try {
   const { Database } = require("bun:sqlite") as typeof import("bun:sqlite")
-  const db = new Database(join(homedir(), ".local/state/unsloth-engage/engage.db"), { readonly: true })
+  const db = new Database(join(homedir(), ".local/state/opencode-engage/engage.db"), { readonly: true })
   const row = db.query("SELECT value FROM kv WHERE key = 'config'").get() as { value: string } | null
   db.close()
   if (row) {

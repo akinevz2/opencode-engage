@@ -256,7 +256,7 @@ export async function adoptPrompt(
 /** Reads the registered monitor record (shared with the monitor routine). */
 export function monitorRecord(): { pid: number; winid: string } | null {
   try {
-    return JSON.parse(readFileSync(`${process.env.HOME}/.local/state/unsloth-engage/monitor.json`, "utf8"))
+    return JSON.parse(readFileSync(`${process.env.HOME}/.local/state/opencode-engage/monitor.json`, "utf8"))
   } catch {
     return null
   }
@@ -264,7 +264,7 @@ export function monitorRecord(): { pid: number; winid: string } | null {
 
 export function writeMonitorRecord(record: { pid: number; winid: string; ts?: string }): void {
   try {
-    const dir = `${process.env.HOME}/.local/state/unsloth-engage`
+    const dir = `${process.env.HOME}/.local/state/opencode-engage`
     writeFileSync(`${dir}/monitor.json`, JSON.stringify(record))
   } catch {
     /* best-effort */

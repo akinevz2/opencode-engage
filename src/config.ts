@@ -24,7 +24,7 @@ const CONFIG_KEY = "config"
 export function readStoredConfig(dbPath?: string): EngageConfigStore | null {
   try {
     const { Database } = require("bun:sqlite") as typeof import("bun:sqlite")
-    const file = dbPath ?? `${homedir()}/.local/state/unsloth-engage/engage.db`
+    const file = dbPath ?? `${homedir()}/.local/state/opencode-engage/engage.db`
     const db = new Database(file, { readonly: true })
     const row = db.query("SELECT value FROM kv WHERE key = ?").get(CONFIG_KEY) as
       | { value: string }
@@ -40,7 +40,7 @@ export function readStoredConfig(dbPath?: string): EngageConfigStore | null {
 
 export function saveStoredConfig(store: EngageConfigStore, dbPath?: string): void {
   const { Database } = require("bun:sqlite") as typeof import("bun:sqlite")
-  const file = dbPath ?? `${homedir()}/.local/state/unsloth-engage/engage.db`
+  const file = dbPath ?? `${homedir()}/.local/state/opencode-engage/engage.db`
   const db = new Database(file)
   db.query("INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(
     CONFIG_KEY,
@@ -167,8 +167,8 @@ export function resolveConfig(options: EngageOptions = {}): EngageConfig {
     }
   }
 
-  if (!plannerKey) throw new Error("unsloth-engage: planner API key not configured (run the configure flow)")
-  if (!implementerKey) throw new Error("unsloth-engage: implementer token not configured (run the configure flow)")
+  if (!plannerKey) throw new Error("opencode-engage: planner API key not configured (run the configure flow)")
+  if (!implementerKey) throw new Error("opencode-engage: implementer token not configured (run the configure flow)")
 
   return {
     rarebox: { base: plannerBase, key: plannerKey },
@@ -185,7 +185,7 @@ export function resolveConfig(options: EngageOptions = {}): EngageConfig {
     maxPendingProposals: options.maxPendingProposals ?? DEFAULTS.maxPendingProposals,
     stateThreadLimit: options.stateThreadLimit ?? DEFAULTS.stateThreadLimit,
     engageDbPath:
-      options.engageDbPath ?? `${homedir()}/.local/state/unsloth-engage/engage.db`,
+      options.engageDbPath ?? `${homedir()}/.local/state/opencode-engage/engage.db`,
     contextStrategy: options.contextStrategy ?? DEFAULTS.contextStrategy,
   }
 }
