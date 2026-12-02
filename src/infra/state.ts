@@ -1,5 +1,6 @@
-import type { UsageRecord } from "./unsloth"
-import type { TaskMeta } from "./tasks"
+import type { UsageRecord } from "../node/api"
+import type { TaskMeta } from "../engine/tasks"
+import { emptyFleetState, type FleetState, type QueuedJob } from "../fleet"
 
 export interface EngageState {
   rotation: string[]
@@ -16,8 +17,15 @@ export interface EngageState {
   feedback: { ts: string; feature: string; note: string }[]
   spec: { invariants: string[] }
   sessionAgentWinid?: string
-  project: { name: string; tag: string; startedAt: string; winid?: string } | null
+  project: { name: string; tag: string; startedAt: string; winid?: string; workdir?: string } | null
   sessionId?: string
+  /** The runtime fleet view (windows + assignments + votes). The DURABLE
+   * handle registry lives separately, under its own SQLite kv key. */
+  fleet: FleetState
+  /** The independent-job queue: submitted by a session, executed when the
+   * session's agents are idle AND the required node (if any) is reachable —
+   * entries block until then. */
+  queue: QueuedJob[]
 }
 
 export interface JsonStorage {
@@ -32,13 +40,29 @@ export function emptyState(): EngageState {
   return {
     rotation: [], active: "", stats: {}, tasks: [], thread: [], summary: "", log: [],
     operatorNotes: [], usage: [], brief: null, steering: [], feedback: [], spec: { invariants: [] },
-    project: null,
+    project: null, fleet: emptyFleetState(), queue: [],
   }
 }
 
 export async function loadState(storage: JsonStorage): Promise<EngageState> {
   const raw = await storage.get(STATE_KEY)
-  return raw && typeof raw === "object" ? (raw as EngageState) : emptyState()
+  const state = raw && typeof raw === "object" ? (raw as EngageState) : emptyState()
+  // the fleet view normalizes on EVERY load: the daemon and the CLI read the
+  // state WITHOUT the rotation wrapper — an old stored shape (no mains, no
+  // availability) must never surface as undefined there
+  return normalizeFleet(state)
+}
+
+/** Repairs the fleet view's collections in place (idempotent). */
+export function normalizeFleet(state: EngageState): EngageState {
+  if (!state.fleet || typeof state.fleet !== "object") state.fleet = emptyFleetState()
+  if (!state.fleet.consoles || typeof state.fleet.consoles !== "object") state.fleet.consoles = {}
+  if (!state.fleet.assignments || typeof state.fleet.assignments !== "object") state.fleet.assignments = {}
+  if (!Array.isArray(state.fleet.votes)) state.fleet.votes = []
+  if (!state.fleet.availability || typeof state.fleet.availability !== "object") state.fleet.availability = {}
+  if (!state.fleet.mains || typeof state.fleet.mains !== "object") state.fleet.mains = {}
+  if (!Array.isArray(state.queue)) state.queue = []
+  return state
 }
 
 export async function saveState(storage: JsonStorage, state: EngageState): Promise<void> {
@@ -67,5 +91,5 @@ export function normalize(state: EngageState, rotation: string[], threadLimit: n
   if (!Array.isArray(state.feedback)) state.feedback = []
   if (!state.spec || !Array.isArray(state.spec.invariants)) state.spec = { invariants: [] }
   if (state.project === undefined) state.project = null
-  return state
+  return normalizeFleet(state)
 }

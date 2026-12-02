@@ -2,6 +2,8 @@ export interface NodeProbe {
   address: string
   port: number
   base: string
+  /** true when the node answered its model list (the connection signal) */
+  reachable: boolean
   /** true when the openapi surface identifies an Unsloth UI Backend */
   unsloth: boolean
   unslothVersion?: string
@@ -12,7 +14,7 @@ export interface NodeProbe {
   error?: string
 }
 
-import { resolveToken } from "./config"
+import { resolveToken } from "./machines"
 
 async function getJson(url: string, token?: string, timeoutMs = 8000): Promise<unknown | null> {
   try {
@@ -31,7 +33,7 @@ async function getJson(url: string, token?: string, timeoutMs = 8000): Promise<u
  * never SSH (a stub for later: probeNode stays the only entry point). */
 export async function probeNode(address: string, port: number, token?: string): Promise<NodeProbe> {
   const base = `http://${address}:${port}`
-  const probe: NodeProbe = { address, port, base, unsloth: false, models: [] }
+  const probe: NodeProbe = { address, port, base, unsloth: false, reachable: false, models: [] }
 
   const openapi = (await getJson(`${base}/openapi.json`, token)) as
     | { info?: { title?: string; version?: string } }
@@ -71,6 +73,7 @@ export async function probeNode(address: string, port: number, token?: string): 
     | { data?: { id: string }[] }
     | null
   probe.models = (models?.data ?? []).map((m) => m.id)
+  probe.reachable = !!models
 
   if (!probe.unsloth && probe.models.length === 0) {
     probe.error = "no Unsloth backend and no OpenAI-compatible models detected"

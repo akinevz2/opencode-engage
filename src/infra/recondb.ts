@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite"
 import { mkdirSync } from "node:fs"
 import { dirname } from "node:path"
-import { TASK_PREFIX } from "./tasks"
+import { TASK_PREFIX } from "../engine/tasks"
 import { STATE_KEY, type JsonStorage } from "./state"
 
 /** Seed catalog: known read-only surfaces worth probing by default. */

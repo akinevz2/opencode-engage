@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test"
-import { openReconDb, jsonStorage, seedIfEmpty } from "../src/recondb"
-import { loadState, normalize, saveState, LOCK_KEY } from "../src/state"
-import { saveTask, getTask, markTask } from "../src/tasks"
-import { migrateLegacy } from "../src/recondb"
-import type { TaskRecord } from "../src/operations"
+import { openReconDb, jsonStorage, seedIfEmpty } from "../src/infra/recondb"
+import { loadState, normalize, saveState, LOCK_KEY } from "../src/infra/state"
+import { saveTask, getTask, markTask } from "../src/engine/tasks"
+import { migrateLegacy } from "../src/infra/recondb"
+import type { TaskRecord } from "../src/engine/operations"
 
 function record(id: string): TaskRecord {
   return {

@@ -1,0 +1,29 @@
+{
+  "name": "opencode-engage-tui",
+  "version": "0.1.0",
+  "description": "engage-tui: the engage control panel (OpenTUI TSX) + the legacy ANSI monitor",
+  "type": "module",
+  "bin": {
+    "engage-tui": "./src/legacy.ts",
+    "engage-panel": "./src/panel/main.tsx"
+  },
+  "files": [
+    "src"
+  ],
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "bunx tsc --noEmit"
+  },
+  "dependencies": {
+    "@opentui/core": "latest",
+    "@opentui/solid": "latest",
+    "solid-js": "^1.9.12"
+  },
+  "optionalDependencies": {
+    "@opentui/core-linux-x64": "0.9.12",
+    "@opentui/core-linux-x64-musl": "0.9.12"
+  },
+  "devDependencies": {
+    "@types/bun": "latest"
+  }
+}

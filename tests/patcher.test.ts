@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
-import { resolveSafe, previewOperations, applyOperations } from "../src/patcher"
-import type { FileOperation } from "../src/operations"
+import { resolveSafe, previewOperations, applyOperations } from "../src/engine/patcher"
+import type { FileOperation } from "../src/engine/operations"
 import { mkdtemp, writeFile, mkdir, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"

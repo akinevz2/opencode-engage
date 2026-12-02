@@ -1,22 +1,47 @@
 import { Plugin } from "@opencode/plugin"
 import { resolveConfig, type EngageConfig, type EngageOptions } from "./config"
-import { runDelegate, compactMemory } from "./delegate"
-import { applyOperations } from "./patcher"
-import { resolveSafe } from "./patcher"
-import { ensureMonitor } from "./monitor"
-import { beginProject, adoptPrompt, focusCompanion, focusSessionChat } from "./project"
-import { probeNode } from "./probe"
-import { readStoredConfig, saveStoredConfig, type MachineConfig } from "./config"
-import { notifyProposal } from "./notify"
+import { runDelegate, compactMemory } from "./engine/delegate"
+import { processJobQueue } from "./engine/queue"
+import { applyOperations } from "./engine/patcher"
+import { resolveSafe } from "./engine/patcher"
+import { ensureMonitor } from "./panel/window"
+import { beginProject, adoptPrompt, closeWorkspace, joinWorkspace } from "./workspace/tag"
+import { withWorkspaceLock } from "./workspace/lock"
+import { tagExists } from "./registry/placement"
+import { reportToDaemon } from "./ipc/socket"
+import { focusSessionChat } from "./editor/client"
+import { focusCompanion } from "./panel/window"
+import { probeNode } from "./node/probe"
+import {
+  readStoredConfig,
+  saveStoredConfig,
+  resolveToken,
+  type Endpoint,
+  type MachineConfig,
+} from "./node/machines"
+import { ensureFleetConsoles, closeConsole, pruneConsoles } from "./console/mini"
+import { warmup } from "./node/api"
+import { chat, extractJson } from "./node/api"
+import { isRole, markNodeAvailability, type ForumTally, type Role } from "./fleet"
+import { validateAgentResponse } from "./contracts"
+import "./panel/window" // side-effect: registers the panel's cleanup handler
+import "./console/mini" // side-effect: registers the console's cleanup handler
+import "./workspace/tag" // side-effect: registers the workspace's cleanup handler
+import "./ipc/socket" // side-effect: registers the ipc channel's cleanup handler
+import { reconcileResources } from "./registry/store"
+import { notifyProposal } from "./infra/notify"
 import {
   openReconDb,
   seedIfEmpty,
   jsonStorage,
   migrateLegacy,
   type ReconDb,
-} from "./recondb"
-import { getTask, markTask, saveTask } from "./tasks"
-import { loadState, log, normalize, saveState, type EngageState } from "./state"
+} from "./infra/recondb"
+import { getTask, markTask, saveTask } from "./engine/tasks"
+import type { QueuedJob } from "./fleet"
+import { loadState, log, normalize, normalizeFleet, saveState, type EngageState } from "./infra/state"
+import { logger } from "./infra/log"
+import { emitEvent } from "./infra/events"
 
 /** Narrow view of the plugin context we rely on. */
 interface EngageCtx {
@@ -116,11 +141,54 @@ export default Plugin.define({
     }
 
     const storage = db ? jsonStorage(db) : c.storage
+    // the durable resource registry heals against reality on every plugin
+    // start: dead handles close out, orphaned windows adopt back in (the
+    // crash-survival contract — close_workspace always owns what's on screen)
+    if (db) {
+      try {
+        const reconciliation = await reconcileResources(storage)
+        const parts = [
+          reconciliation.live.length ? `${reconciliation.live.length} live` : "",
+          reconciliation.deadMarked.length ? `${reconciliation.deadMarked.length} dead closed` : "",
+          reconciliation.adopted.length ? `${reconciliation.adopted.length} adopted` : "",
+        ].filter(Boolean)
+        if (parts.length) emitEvent("operator", "note", "system", `resource registry reconciled: ${parts.join(", ")}`)
+      } catch {
+        /* reconciliation is best-effort at setup */
+      }
+    }
     const getState = async (): Promise<EngageState> => {
       const state = await loadState(storage)
-      return config ? normalize(state, config.rotation, config.stateThreadLimit) : state
+      return normalizeFleet(config ? normalize(state, config.rotation, config.stateThreadLimit) : state)
     }
     const save = (state: EngageState) => saveState(storage, state)
+
+    // ── availability heartbeat ──────────────────────────────────────────
+    // a scheduler heartbeat, not a liveness poll: it exists ONLY while jobs
+    // wait for their node; the last pass with nothing waiting stops it
+    let heartbeat: ReturnType<typeof setInterval> | null = null
+    const stopHeartbeat = (): void => {
+      if (heartbeat) {
+        clearInterval(heartbeat)
+        heartbeat = null
+      }
+    }
+    heartbeat = setInterval(() => {
+      void (async () => {
+        if (!config) return stopHeartbeat()
+        const state = await getState()
+        const waiting = state.queue.filter((j) => j.status === "waiting")
+        if (waiting.length === 0) return stopHeartbeat()
+        for (const job of waiting) {
+          await processJobQueue(state, storage, config, job.sessionID)
+        }
+        await save(state)
+      })().catch((e) => {
+        logger.error("heartbeat", `queue pass failed`, { error: String(e) })
+      })
+    }, 60_000)
+    void heartbeat
+
 
     // ── agent-turn focus discipline ─────────────────────────────────────
     // when an engage workload is delegated during a turn, focus moves to the
@@ -146,6 +214,18 @@ export default Plugin.define({
               turn.engaged = false
               continue
             }
+            // termination by the user: the session is deleted/archived — the
+            // workspace tears itself down automatically (the composition of
+            // every registered cleanup handler)
+            if (type === "session.deleted" || type === "session.archived") {
+              const state = await getState()
+              if (state.project || Object.keys(state.fleet.consoles).length > 0) {
+                const report = await closeWorkspace(state, storage)
+                await save(state)
+                log(state, `auto teardown (${type}): ${report.length} handle(s) released`)
+              }
+              continue
+            }
             if (
               type === "session.execution.succeeded" ||
               type === "session.execution.failed" ||
@@ -156,7 +236,25 @@ export default Plugin.define({
                 const state = await getState()
                 if (state.project) {
                   const detail = focusSessionChat()
+                  // R8: the focus handback IS a focus event — stamp it so the
+                  // panel's MRU focus-back ranks live, not from begin/join
+                  for (const [winid, entry] of Object.entries(state.fleet.mains)) {
+                    if (entry.sessionID === sid) {
+                      state.fleet.mains[winid].lastFocusedAt = new Date().toISOString()
+                    }
+                  }
                   log(state, `turn end (${type.replace("session.execution.", "")}): ${detail}`)
+                  await save(state)
+                }
+              }
+              // the session's agents are IDLE: its queued independent jobs
+              // may run now, gated on node availability (blocking entries
+              // wait for their node to reach an available state)
+              if (sid && config) {
+                const state = await getState()
+                const pending = state.queue.filter((j) => j.sessionID === sid)
+                if (pending.length > 0) {
+                  await processJobQueue(state, storage, config, sid)
                   await save(state)
                 }
               }
@@ -227,12 +325,306 @@ export default Plugin.define({
       })
       editor.add({
         name: "monitor",
-        description: "Spawn the live monitor TUI on the current view (or focus and re-tile an existing one): two model-stream panes plus a steering field, tiled side by side with the opencode client",
+        description: "Spawn the fleet-manager control panel on the current view (or focus and re-tile an existing one): per-node connection status, load, resources, and mini-window tracking — tiled side by side with the opencode client",
         input: schema({}),
         options: { namespace: "engage", codemode: true },
         execute: async () => {
           const result = await ensureMonitor()
+          // a freshly spawned panel joins the durable resource registry
+          if (result.spawned && result.winid && db) {
+            const { addResource } = await import("./registry/store")
+            const { makeDescriptor } = await import("./registry/resources")
+            const { readMonitorRegistration } = await import("./panel/window")
+            await addResource(
+              storage,
+              makeDescriptor({
+                kind: "window",
+                component: "fleet-monitor",
+                winid: result.winid,
+                pid: readMonitorRegistration()?.pid,
+                description: "fleet-manager control panel",
+              }),
+            )
+          }
           return ok(result.detail)
+        },
+      })
+      editor.add({
+        name: "fleet_assign",
+        description: "Assign a role + model per node from the STATIC role list (planner|implementer|reviewer — never VRAM-derived). Run engage_forum_vote FIRST so the tally can inform the operator, then ASK THE USER in this window for the assignment, store it, and warm the assigned models on their nodes.",
+        input: schema({
+          assignments: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                node: { type: "string", description: "the node key address:port" },
+                role: { type: "string", description: "planner | implementer | reviewer" },
+                model: { type: "string", description: "the model id to run as this role on this node" },
+              },
+              required: ["node", "role", "model"],
+              additionalProperties: false,
+            },
+          },
+        }, ["assignments"]),
+        options: { namespace: "engage", codemode: true },
+        execute: async ({ assignments }, context) => {
+          if (!config) return ok(`not configured: ${configError}`)
+          if (!db) return ok("store unavailable")
+          const list = Array.isArray(assignments) ? (assignments as { node?: unknown; role?: unknown; model?: unknown }[]) : []
+          if (list.length === 0) return ok("no assignments given")
+          const stored = readStoredConfig(config.engageDbPath)
+          if (!stored?.machines?.length) return ok("no machines configured — run config_set first")
+          const state = await getState()
+          const accepted: { node: string; role: Role; model: string; warmed: boolean }[] = []
+          const rejected: string[] = []
+          for (const entry of list) {
+            const node = String(entry.node ?? "")
+            const role = entry.role
+            const model = String(entry.model ?? "")
+            const machine = stored.machines.find((m) => `${m.address}:${m.port}` === node)
+            if (!machine) {
+              rejected.push(`${node}: not a configured machine`)
+              continue
+            }
+            if (!isRole(role)) {
+              rejected.push(`${node}: role "${String(role)}" is not one of the declared roles`)
+              continue
+            }
+            if (!model) {
+              rejected.push(`${node}: empty model`)
+              continue
+            }
+            const ts = new Date().toISOString()
+            state.fleet.assignments[node] = { role, model, ts }
+            // the assignment also persists in the machine config store so it
+            // survives restarts (resolveConfig consults it first)
+            const persist = readStoredConfig(config.engageDbPath) ?? { machines: stored.machines }
+            saveStoredConfig(
+              {
+                ...persist,
+                machines: persist.machines,
+                assignments: { ...(persist.assignments ?? {}), [node]: { role, model, ts } },
+              },
+              config.engageDbPath,
+            )
+            // load the assigned model on its node (fire-and-forget warm)
+            const endpoint: Endpoint = {
+              base: `http://${machine.address}:${machine.port}`,
+              key: resolveToken(machine.token),
+            }
+            warmup(endpoint, model, { maxSeqLength: config.maxSeqLength })
+            accepted.push({ node, role, model, warmed: true })
+            emitEvent("operator", "note", "system", `fleet assign: ${node} -> ${role} (${model})`)
+          }
+          log(state, `fleet_assign: ${accepted.length} accepted, ${rejected.length} rejected`)
+          await save(state)
+          return ok(
+            [
+              accepted.length ? "assigned:\n" + accepted.map((a) => `- ${a.node} -> ${a.role} (${a.model}) [warming]`).join("\n") : "",
+              rejected.length ? "rejected:\n" + rejected.map((r) => `- ${r}`).join("\n") : "",
+              accepted.length ? "next: the assigned models warm on their nodes; the first delegation uses them." : "",
+            ].filter(Boolean).join("\n\n"),
+          )
+        },
+      })
+      editor.add({
+        name: "forum_vote",
+        description: "Run the forum vote: each configured node's assigned model is asked which role(s) it thinks it would best fill; responses are validated against the vote contract and tallied per role. Present the tally to the operator — the operator's fleet_assign decision remains final.",
+        input: schema({}),
+        options: { namespace: "engage", codemode: true },
+        execute: async () => {
+          if (!config) return ok(`not configured: ${configError}`)
+          const stored = readStoredConfig(config.engageDbPath)
+          if (!stored?.machines?.length) return ok("no machines configured")
+          const state = await getState()
+          const tally: ForumTally = { ts: new Date().toISOString(), votes: [], aggregate: {} }
+          for (const machine of stored.machines) {
+            const node = `${machine.address}:${machine.port}`
+            const endpoint: Endpoint = {
+              base: `http://${machine.address}:${machine.port}`,
+              key: resolveToken(machine.token),
+            }
+            const model = state.fleet.assignments[node]?.model ?? machine.preferredModel
+            if (!model) {
+              tally.votes.push({ node, error: "no model assigned or preferred" })
+              continue
+            }
+            try {
+              const raw = await chat(
+                endpoint,
+                model,
+                [
+                  {
+                    role: "system",
+                    content:
+                      'You are one node in a local-compute agent fleet. Reply with ONLY a JSON object of shape {"kind":"vote","selfAssessment":[{"role":"planner"|"implementer"|"reviewer","confidence":<0..1>,"reasons":[str]}]}. Rate EACH role you could genuinely fill; be honest about your size and capability.',
+                  },
+                  {
+                    role: "user",
+                    content: JSON.stringify({
+                      roles: ["planner", "implementer", "reviewer"],
+                      roleDescriptions: {
+                        planner: "decomposes tasks, plans and reviews — needs reasoning depth",
+                        implementer: "produces file operations for delegated tasks — needs coding reliability",
+                        reviewer: "approves/rejects proposals — needs careful judgement",
+                      },
+                      you: {
+                        node,
+                        model,
+                        gpu: machine.gpuName ?? "unknown",
+                        vramGb: machine.vramGb ?? null,
+                      },
+                    }),
+                  },
+                ],
+                2048,
+                0.2,
+              )
+              const parsed = validateAgentResponse(extractJson(raw))
+              if (parsed.kind !== "vote") {
+                tally.votes.push({ node, model, error: `expected a vote, got ${parsed.kind}` })
+                continue
+              }
+              tally.votes.push({ node, model, selfAssessment: parsed.selfAssessment })
+              markNodeAvailability(state, node, true)
+              for (const entry of parsed.selfAssessment) {
+                if (!isRole(entry.role)) continue
+                tally.aggregate[entry.role] = (tally.aggregate[entry.role] ?? 0) + entry.confidence
+              }
+            } catch (e) {
+              tally.votes.push({ node, model, error: (e as Error).message })
+              markNodeAvailability(state, node, false, `vote: ${(e as Error).message}`)
+            }
+          }
+          state.fleet.votes.push(tally)
+          if (state.fleet.votes.length > 10) state.fleet.votes = state.fleet.votes.slice(-10)
+          log(state, `forum vote: ${tally.votes.filter((v) => !v.error).length}/${tally.votes.length} nodes voted`)
+          await save(state)
+          return ok(JSON.stringify(tally, null, 2))
+        },
+      })
+      editor.add({
+        name: "fleet_join",
+        description: "Request a node to join the fleet MID-PROJECT: probes it, adds (or refreshes) it in the machine config, spawns its `opencode mini` console tiled adjacent to the opencode client, and registers the window as a durable resource handle. Ask the user for the node's address/port/token before calling; model assignment follows via fleet_assign.",
+        input: schema({
+          address: { type: "string" },
+          port: { type: "number" },
+          token: { type: "string", description: "raw token, or an env:NAME / file:PATH reference" },
+          preferredModel: { type: "string" },
+          miniModel: { type: "string", description: "the provider/model the console binds to (optional)" },
+        }, ["address", "port"]),
+        options: { namespace: "engage", codemode: true },
+        execute: async (input, context) => {
+          if (!config) return ok(`not configured: ${configError}`)
+          if (!db) return ok("store unavailable")
+          const address = String(input.address ?? "")
+          const port = Number(input.port ?? 0)
+          if (!address || !Number.isFinite(port) || port <= 0) return ok("address and port are required")
+          const node = `${address}:${port}`
+          const state = await getState()
+          const probe = await probeNode(address, port, input.token ? String(input.token) : undefined)
+          markNodeAvailability(state, node, probe.models.length > 0 || !!probe.gpuName, probe.error)
+          if (probe.error && probe.models.length === 0) {
+            await save(state)
+            return ok(`node ${node} refused to join: ${probe.error}`)
+          }
+          // add/refresh the machine in the persisted config
+          const persist = readStoredConfig(config.engageDbPath) ?? { machines: [] }
+          const machines = persist.machines.filter((m) => `${m.address}:${m.port}` !== node)
+          machines.push({
+            address,
+            port,
+            token: input.token ? String(input.token) : undefined,
+            vramGb: probe.vramGb,
+            gpuName: probe.gpuName,
+            preferredModel: input.preferredModel ? String(input.preferredModel) : (probe.models[0] ?? ""),
+            models: probe.models,
+            ...(input.miniModel ? { miniModel: String(input.miniModel) } : {}),
+          })
+          saveStoredConfig({ ...persist, machines }, config.engageDbPath)
+          log(state, `fleet join: ${node} (${probe.gpuName ?? "?"}, ${probe.models.length} model(s))`)
+          emitEvent("operator", "note", "system", `fleet join: ${node} joined`)
+          // mid-project: its console spawns now; otherwise it spawns when the
+          // workspace is next prepared
+          let consoleDetail = "console will spawn with the next workspace"
+          if (state.project) {
+            const spawns = await ensureFleetConsoles(config, state, storage, node)
+            consoleDetail = spawns.map((s) => `${s.node}: ${s.detail}`).join("; ") || "no console spawned"
+          }
+          await save(state)
+          return ok(
+            [
+              `${node} joined the fleet (${probe.gpuName ?? "unknown GPU"}, ${probe.vramGb ?? "?"} GiB, ${probe.models.length} model(s))`,
+              `console: ${consoleDetail}`,
+              `next: offer engage_forum_vote so the node can self-assess, then ask the operator for fleet_assign (role + model)`,
+            ].join("\n"),
+          )
+        },
+      })
+      editor.add({
+        name: "fleet_dismiss",
+        description: "Dismiss a node: closes its console through the registry's cleanup handler, clears its role assignment, and REMOVES it from the machine config by default (forget=false keeps it configured). The node's window is verified closed, not assumed.",
+        input: schema({
+          node: { type: "string", description: "the node key address:port" },
+          forget: { type: "boolean", description: "keep the machine configured (default false = remove from the config)" },
+        }, ["node"]),
+        options: { namespace: "engage", codemode: true },
+        execute: async (input, context) => {
+          if (!config) return ok(`not configured: ${configError}`)
+          const node = String(input.node ?? "")
+          if (!node) return ok("node key (address:port) is required")
+          const state = await getState()
+          const parts: string[] = []
+          if (state.fleet.consoles[node]) {
+            parts.push(`console: ${await closeConsole(state, storage, node)}`)
+          } else {
+            parts.push("console: none spawned")
+          }
+          if (state.fleet.assignments[node]) {
+            delete state.fleet.assignments[node]
+            parts.push("assignment cleared (session)")
+          }
+          const persist = readStoredConfig(config.engageDbPath)
+          if (persist) {
+            let assignments = persist.assignments
+            if (assignments?.[node]) {
+              const { [node]: _dropped, ...rest } = assignments
+              assignments = rest
+              parts.push("assignment cleared (persisted)")
+            }
+            let machines = persist.machines
+            if (input.forget === true) {
+              machines = machines.filter((m) => `${m.address}:${m.port}` !== node)
+              parts.push("machine forgotten")
+            }
+            saveStoredConfig({ ...persist, machines, assignments }, config.engageDbPath)
+          }
+          log(state, `fleet dismiss: ${node}`)
+          emitEvent("operator", "note", "system", `fleet dismiss: ${node} dismissed`)
+          await save(state)
+          return ok(`${node} dismissed:\n${parts.map((p) => `- ${p}`).join("\n")}`)
+        },
+      })
+      editor.add({
+        name: "close_workspace",
+        description: "Close the workspace and free the screen: runs EVERY registered cleanup handler (each console window, the fleet-manager window, the workspace tag, ipc channels), persists each outcome in the durable resource registry, and clears the runtime fleet view. Also runs AUTOMATICALLY when the session is deleted or archived.",
+        input: schema({}),
+        options: { namespace: "engage", codemode: true },
+        execute: async (_input, context) => {
+          if (process.env.OPENCODE_SESSION_ID && context.sessionID !== process.env.OPENCODE_SESSION_ID) {
+            return ok("engage is bound to another session — close refused here.")
+          }
+          const state = await getState()
+          if (!state.project && Object.keys(state.fleet.consoles).length === 0) {
+            return ok("no workspace open")
+          }
+          const report = await closeWorkspace(state, storage)
+          await save(state)
+          return ok(
+            "workspace closed:\n" +
+              report.map((r) => `${r.ok ? "OK " : "FAIL"} ${r.id} — ${r.detail}`).join("\n"),
+          )
         },
       })
       editor.add({
@@ -258,6 +650,7 @@ export default Plugin.define({
                 port: { type: "number" },
                 token: { type: "string" },
                 preferredModel: { type: "string" },
+                models: { type: "array", items: { type: "string" }, description: "the node's VALID model set — first = primary, the rest are fallbacks on a measured high error rate" },
               },
               required: ["address", "port"],
               additionalProperties: false,
@@ -265,29 +658,45 @@ export default Plugin.define({
           },
         }, ["machines"]),
         options: { namespace: "engage", codemode: true },
-        execute: async ({ machines }) => {
+        execute: async ({ machines }, context) => {
           if (!config) return ok(`not configured: ${configError}`)
-          const list = Array.isArray(machines) ? (machines as { address?: string; port?: number; token?: string; preferredModel?: string }[]) : []
+          const list = Array.isArray(machines) ? (machines as { address?: string; port?: number; token?: string; preferredModel?: string; miniModel?: string; models?: unknown }[]) : []
           const probed: MachineConfig[] = []
-          for (const m of list.slice(0, 2)) {
+          for (const m of list.slice(0, 4)) {
             const result = await probeNode(String(m.address), Number(m.port), m.token ? String(m.token) : undefined)
+            // roles are NOT derived here anymore: the role list is static and
+            // assignment happens at runtime (fleet_assign), optionally informed
+            // by the forum vote. VRAM/GPU are display facts only.
+            const validModels = Array.isArray(m.models) ? (m.models as unknown[]).map((x) => String(x)).filter(Boolean) : undefined
             const machine: MachineConfig = {
               address: String(m.address),
               port: Number(m.port),
               token: m.token ? String(m.token) : undefined,
               vramGb: result.vramGb,
               gpuName: result.gpuName,
-              role: "implementer",
-              preferredModel: m.preferredModel ? String(m.preferredModel) : (result.models[0] ?? ""),
+              preferredModel: m.preferredModel ? String(m.preferredModel) : (validModels?.[0] ?? result.models[0] ?? ""),
+              validModels,
               models: result.models,
+              ...(m.miniModel ? { miniModel: String(m.miniModel) } : {}),
             }
             probed.push(machine)
           }
-          // the biggest-VRAM node plans; the rest implement
-          probed.sort((a, b) => (b.vramGb ?? 0) - (a.vramGb ?? 0))
-          if (probed.length > 0) probed[0].role = "planner"
           saveStoredConfig({ machines: probed }, config.engageDbPath)
-          return ok(JSON.stringify({ stored: probed }, null, 2))
+          // the operator confirmed the connections — the panel + consoles
+          // spawn NOW when a workspace is open (the confirmation contract)
+          const state = await getState()
+          let spawnDetail = ""
+          if (state.project?.tag && tagExists(state.project.tag)) {
+            await pruneConsoles(state, storage)
+            const consoles = await ensureFleetConsoles(config, state, storage)
+            spawnDetail = consoles.length
+              ? "\n\nspawned on confirmation:\n" + consoles.map((c) => `- ${c.node}: ${c.detail}`).join("\n")
+              : ""
+          }
+          void reportToDaemon({ kind: "config-changed" })
+          log(state, `config_set: ${probed.length} machine(s)${state.project ? " (+spawn pass)" : ""}`)
+          await save(state)
+          return ok(JSON.stringify({ stored: probed, note: "roles unassigned — call fleet_assign after the fleet windows spawn" + spawnDetail }, null, 2))
         },
       })
       editor.add({
@@ -302,24 +711,73 @@ export default Plugin.define({
       })
       editor.add({
         name: "begin_project",
-        description: "Collapse all tags into the current view, allocate a fresh tag (named after the project when given), move the opencode client there, spawn/focus the observer tiled side by side, and focus opencode for continued input",
-        input: schema({ name: { type: "string" } }),
+        description: "Open the engage workspace. DUAL MODE: on an EXISTING project workspace, the session JOINS — its window becomes a tab over the original main agent window (shared panel, no rename); on an EMPTY workspace it LOCKS, brings the TUI to a new intelligently-named tag, and unlocks. When no nodes are configured, returns the configure questions instead — ask the user (hostname, port, token per node + each node's valid model set), then config_set.",
+        input: schema({ name: { type: "string" }, workdir: { type: "string" } }),
         options: { namespace: "engage", codemode: true },
-        execute: async ({ name }, context) => {
-          // workspace routines are bound to the engage session: another
-          // opencode session invoking this must not hijack the workspace
-          if (process.env.OPENCODE_SESSION_ID && context.sessionID !== process.env.OPENCODE_SESSION_ID) {
-            return ok("engage is bound to another session — workspace setup refused here.")
-          }
+        execute: async ({ name, workdir }, context) => {
           const state = await getState()
-          const result = await beginProject(name ? String(name) : undefined, state.sessionAgentWinid ?? null)
-          if (name) {
-            state.project = { name: String(name), tag: result.tag, startedAt: new Date().toISOString(), winid: result.opencode ?? undefined }
-            state.brief = state.brief ?? { goal: String(name), systems: [], constraints: [] }
+          // ── configuration gate ────────────────────────────────────────
+          if (!config) {
+            return ok(
+              [
+                "configuration required before the workspace can open. Ask the user IN THIS WINDOW:",
+                "1. per node: hostname, port, and token (env:NAME / file:PATH / raw)",
+                "2. per node: the VALID model set — first = primary, the rest are fallbacks on a measured high error rate",
+                "then call engage config_set with the machines (including models). After confirmation the panel and consoles spawn.",
+                configError ? `current config error: ${configError}` : "",
+              ].filter(Boolean).join("\n"),
+            )
           }
-          log(state, `project tag "${result.tag}": ${result.detail}`)
-          await save(state)
-          return ok(result.detail)
+          const stored = readStoredConfig(config.engageDbPath)
+          if (!stored?.machines?.length) {
+            return ok(
+              "no nodes configured yet. Ask the user IN THIS WINDOW for hostname/port/token per node and each node's valid model set (primary first, fallbacks after), then call engage config_set — the panel and consoles spawn on confirmation.",
+            )
+          }
+          // ── join mode: an existing project workspace ──────────────────
+          if (state.project?.tag && tagExists(state.project.tag)) {
+            return ok(await withWorkspaceLock(
+              storage,
+              async () => joinWorkspace(state, storage, config, String(context.sessionID), name ? String(name) : undefined),
+              () => "workspace busy — another session holds the lock; try again in a moment",
+            ))
+          }
+          // ── fresh mode: lock → new intelligently-named tag → unlock ───
+          return ok(await withWorkspaceLock(
+            storage,
+            async () => {
+              const result = await beginProject(name ? String(name) : undefined, state.sessionAgentWinid ?? null, storage)
+              if (name) {
+                state.project = { name: String(name), tag: result.tag, startedAt: new Date().toISOString(), winid: result.opencode ?? undefined }
+                state.brief = state.brief ?? { goal: String(name), systems: [], constraints: [] }
+              }
+              if (state.project) {
+                state.project.workdir = workdir ? String(workdir) : state.project.workdir
+              }
+              // the editor is a MAIN agent window: recorded for the panel's MRU
+              // focus-back and for the last-main-exit workspace dismissal; the
+              // panel learns it over the engage socket (refresh report)
+              if (result.opencode) {
+                state.fleet.mains[result.opencode] = {
+                  sessionID: String(context.sessionID),
+                  lastFocusedAt: new Date().toISOString(),
+                }
+              }
+              log(state, `project tag "${result.tag}": ${result.detail}`)
+              // the workspace is prepared — NOW the plugin spawns the fleet
+              // consoles (one `opencode mini` per configured node), each tiled
+              // as a fleet tab and registered as a durable resource handle
+              await pruneConsoles(state, storage)
+              const consoles = await ensureFleetConsoles(config, state, storage)
+              await save(state)
+              void reportToDaemon({ kind: "refresh" })
+              const consoleDetail = consoles.length
+                ? "\n\nfleet consoles:\n" + consoles.map((c) => `- ${c.node}: ${c.detail}`).join("\n")
+                : ""
+              return result.detail + consoleDetail
+            },
+            () => "workspace busy — another session holds the lock; try again in a moment",
+          ))
         },
       })
       editor.add({
@@ -534,6 +992,40 @@ export default Plugin.define({
         },
       })
       editor.add({
+        name: "job_submit",
+        description: "Queue an INDEPENDENT job for this session: it executes when the session's agents are idle AND the required node (if given) reaches an available state — blocking entries stay queued and are re-checked by the availability heartbeat. The delegate pipeline (propose → review → approve) runs the job.",
+        input: schema({
+          task: { type: "string" },
+          workdir: { type: "string" },
+          requiredNode: { type: "string", description: "the compute node this job needs (address:port) — the job BLOCKS until it is reachable" },
+        }, ["task"]),
+        options: { namespace: "engage", codemode: true },
+        execute: async ({ task, workdir, requiredNode }, context) => {
+          if (!config) return ok(`not configured: ${configError}`)
+          const state = await getState()
+          const job: QueuedJob = {
+            id: `j${Date.now()}`,
+            sessionID: String(context.sessionID),
+            task: String(task),
+            workdir: String(workdir || c.location.directory),
+            ...(requiredNode ? { requiredNode: String(requiredNode) } : {}),
+            ts: new Date().toISOString(),
+            status: "queued",
+          }
+          state.queue.push(job)
+          if (state.queue.length > 20) state.queue = state.queue.slice(-20)
+          log(state, `job queued: ${job.id} (${job.requiredNode ? `blocks on ${job.requiredNode}` : "no node requirement"})`)
+          await save(state)
+          const ahead = state.queue.filter((j) => j.sessionID === job.sessionID).length
+          return ok(
+            [
+              `job ${job.id} queued (position ${ahead} for this session)`,
+              job.requiredNode ? `blocking until ${job.requiredNode} reaches an available state — the availability heartbeat submits it automatically` : "submits on the next idle turn",
+            ].join("\n"),
+          )
+        },
+      })
+      editor.add({
         name: "compact",
         description: "Force compaction of the implementer working memory now",
         input: schema({}),
@@ -604,7 +1096,7 @@ export default Plugin.define({
           await save(existing)
           await c.session.prompt({
             sessionID,
-            text: `Engage phrase received: "${phrase}". A fresh project workspace "${result.tag}" is live with the observer tiled beside you (merged ${result.merged} previous tag(s)); the previous project's record was superseded. Other opencode sessions are independent — NEVER move or restash their windows; this engage workspace belongs to this session only. Interpret the phrase for the engage engine: "maximum resources" means use the full local model rotation aggressively (both hosts), keep context budget-balanced, and minimise any remote-model dependency. Parse the request portion and act on it with the engage tools, proposing a plan first when the task is non-trivial.`,
+            text: `Engage phrase received: "${phrase}". A fresh project workspace "${result.tag}" is live with the observer tiled beside you (the previous project's record was superseded. Other opencode sessions are independent — NEVER move or restash their windows; this engage workspace belongs to this session only. Interpret the phrase for the engage engine: "maximum resources" means use the full local model rotation aggressively (both hosts), keep context budget-balanced, and minimise any remote-model dependency. Parse the request portion and act on it with the engage tools, proposing a plan first when the task is non-trivial.`,
             delivery,
           })
         },

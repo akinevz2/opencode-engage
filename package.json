@@ -8,9 +8,11 @@
     "./cli": "./src/cli.ts"
   },
   "bin": {
-    "opencode-engage": "./src/cli.ts",
-    "engage-tui": "./src/tui.ts"
+    "opencode-engage": "./src/cli.ts"
   },
+  "workspaces": [
+    "packages/*"
+  ],
   "files": [
     "src",
     "README.md"

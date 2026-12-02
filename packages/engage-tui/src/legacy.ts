@@ -11,7 +11,7 @@ import { openSync, readSync, fstatSync, statSync } from "node:fs"
 import { spawn } from "node:child_process"
 import { homedir } from "node:os"
 import { join } from "node:path"
-import { emitEvent } from "./events"
+import { emitEvent } from "../../../src/infra/events"
 
 interface EngageEvent {
   ts: string

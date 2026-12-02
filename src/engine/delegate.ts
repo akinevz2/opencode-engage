@@ -1,15 +1,27 @@
-import type { EngageConfig } from "./config"
-import { chat, chatJson, chatStream, extractJson, setUsageSink, type UsageRecord } from "./unsloth"
+import type { EngageConfig } from "../config"
+import { chat, chatJson, chatStream, extractJson, setUsageSink, type UsageRecord } from "../node/api"
 import { IMPLEMENTER_SYSTEM, SUMMARIZER_SYSTEM, type ImplementerOutput } from "./prompts"
 import { buildTaskMessages, type ContextStrategy } from "./context"
 import { emptyStat, nextModel } from "./rotation"
-import { gatherSources } from "./workspace"
+import { gatherSources } from "./sources"
 import { previewOperations } from "./patcher"
 import type { TaskRecord } from "./operations"
 import { saveTask, type TaskMeta } from "./tasks"
-import { log, type EngageState } from "./state"
-import type { JsonStorage } from "./state"
-import { emitEvent } from "./events"
+import { log, type EngageState } from "../infra/state"
+import type { JsonStorage } from "../infra/state"
+import { markNodeAvailability } from "../fleet"
+import { emitEvent } from "../infra/events"
+import { notifyProposal } from "../infra/notify"
+import { logger } from "../infra/log"
+
+/** The node key behind an endpoint URL (`http://host:port` → `host:port`). */
+function nodeOfEndpoint(base: string): string {
+  try {
+    return new URL(base).host
+  } catch {
+    return base
+  }
+}
 
 export interface DelegateInput {
   task: string
@@ -103,13 +115,37 @@ export async function runDelegate(
     // stream deltas COALESCE into paragraph-sized events: text accumulates
     // and flushes on line breaks (plus a size/time floor), so the monitor
     // sees paragraphs, not one token per line.
-    // Resilience: a model that fails to generate (empty/malformed) rotates
-    // WITHIN the pass — the next model in the ring gets one attempt before
-    // the pass gives up, so a bad node never sinks the delegation.
+    // Resilience contract: the VALID model set is a ring — the primary runs
+    // first; a HIGH ERROR RATE (recent window) engages the fallbacks; a FULL
+    // CYCLE (every model tried, none produced) halts the pass and notifies
+    // the operator loudly: none of the selected models can proceed.
     let parsed: ImplementerOutput | null = null
     let lastError = "no attempt"
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const model = state.active
+    const tried: string[] = []
+    let fullCycle = false
+    const errorRate = (model: string): number => {
+      const stat = state.stats[model]
+      if (!stat || stat.recent.length === 0) return 0
+      const fails = stat.recent.filter((r) => r === 0).length
+      return fails / stat.recent.length
+    }
+    for (let attempt = 0; attempt < state.rotation.length; attempt++) {
+      let model = state.active
+      // error-rate fallback: a degraded model hands the pass to the next
+      // fallback BEFORE wasting an attempt on it
+      if (errorRate(model) >= 0.5 && !tried.includes(model)) {
+        const next = nextModel(state.rotation, model)
+        if (next !== model && !tried.includes(next)) {
+          emitEvent("ws-minifridge", "note", "system", `${model} error rate high — falling back to ${next}`)
+          state.active = next
+          model = next
+        }
+      }
+      if (tried.includes(model)) {
+        fullCycle = true
+        break
+      }
+      tried.push(model)
       const implementerStream = createStreamEmitter("ws-minifridge")
       if (attempt > 0) {
         emitEvent("ws-minifridge", "note", "system", `retrying with ${model} (attempt ${attempt + 1})`)
@@ -118,10 +154,12 @@ export async function runDelegate(
       try {
         raw = await chatStream(config.minifridge, model, messages, 10240, implementerStream.onDelta)
         implementerStream.flush()
+        markNodeAvailability(state, nodeOfEndpoint(config.minifridge.base), true)
       } catch (e) {
         implementerStream.flush()
         lastError = `implementer ${model} error: ${(e as Error).message}`
         emitEvent("ws-minifridge", "error", "system", lastError)
+        markNodeAvailability(state, nodeOfEndpoint(config.minifridge.base), false, lastError)
       }
       if (raw != null) {
         try {
@@ -159,15 +197,24 @@ export async function runDelegate(
       if (stat.recent.length > 6) stat.recent = stat.recent.slice(-6)
       state.stats[model] = stat
       const next = nextModel(state.rotation, model)
-      if (next === model) {
-        log(state, `delegate ${input.workdir}: single-model rotation ring, cannot retry`)
+      if (next === model || tried.includes(next)) {
+        fullCycle = tried.length >= state.rotation.length
         break
       }
       log(state, `delegate ${input.workdir}: ${lastError} -> rotating to ${next} within the pass`)
       state.active = next
     }
     if (!parsed) {
-      const reason = `no implementation: ${lastError}`
+      const reason = fullCycle
+        ? `none of the selected models are able to proceed (full cycle: ${tried.join(" → ")})`
+        : `no implementation: ${lastError}`
+      if (fullCycle) {
+        // the loud halt: the operator is notified directly; the delegation
+        // stops — the session does not spin on a broken model set
+        notifyProposal("engage: delegation halted", reason)
+        logger.error("delegate", `full model cycle exhausted for ${input.workdir}`, { tried })
+        emitEvent("operator", "error", "system", reason)
+      }
       log(state, `delegate ${input.workdir}: ${reason}`)
       return { kind: "none", reason }
     }
@@ -205,8 +252,10 @@ export async function runDelegate(
       }
       review = { verdict: String(parsedReview.verdict ?? "unknown"), comments: String(parsedReview.comments ?? "") }
       emitEvent("ws-rarebox", "decision", "assistant", `verdict: ${review.verdict} — ${review.comments.slice(0, 300)}`)
+      markNodeAvailability(state, nodeOfEndpoint(config.rarebox.base), true)
     } catch (e) {
       emitEvent("ws-rarebox", "error", "system", `review unavailable: ${(e as Error).message}`)
+      markNodeAvailability(state, nodeOfEndpoint(config.rarebox.base), false, `reviewer: ${(e as Error).message}`)
     }
 
     const id = `t${Date.now()}`

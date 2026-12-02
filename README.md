@@ -37,7 +37,7 @@ Add to `opencode.json(c)`:
       "package": "opencode-engage",
       "options": {
         "rarebox": { "baseURL": "http://ws-rarebox:11434", "apiKeyEnv": "RAREBOX_API_KEY" },
-        "minifridge": { "baseURL": "http://192.168.137.25:11434", "tokenFile": "~/token.ws-minifridge" },
+        "minifridge": { "baseURL": "http://192.168.137.25:11434", "tokenEnv": "UNSLOTH_MINIFRIDGE_TOKEN" },
         "engageDbPath": "~/.local/state/opencode-engage/recon.db",
         "schedule": { "enabled": false }
       }

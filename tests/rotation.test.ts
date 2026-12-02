@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { emptyStat, nextModel, record, shouldRotate } from "../src/rotation"
+import { emptyStat, nextModel, record, shouldRotate } from "../src/engine/rotation"
 
 const ROTATION = ["laguna", "reap", "lfm"]
 

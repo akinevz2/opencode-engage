@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test"
-import { buildTaskMessages, scoreSource, rankSources } from "../src/context"
-import { operatorContext } from "../src/delegate"
-import type { ChatMessage } from "../src/unsloth"
-import { emptyState, normalize, type EngageState } from "../src/state"
+import { buildTaskMessages, scoreSource, rankSources } from "../src/engine/context"
+import { operatorContext } from "../src/engine/delegate"
+import type { ChatMessage } from "../src/node/api"
+import { emptyState, normalize, type EngageState } from "../src/infra/state"
 import type { EngageConfig } from "../src/config"
 
 const task = "add a reload button to the polybar config"

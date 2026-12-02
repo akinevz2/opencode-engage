@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { budgetFor, isBigTurn, needsCompaction, outputBuffer, projectedTokens, type Plan } from "../src/governor"
+import { budgetFor, isBigTurn, needsCompaction, outputBuffer, projectedTokens, type Plan } from "../src/engine/governor"
 
 const small: Plan = { target: "ws-minifridge", title: "t", description: "short", steps: ["one"] }
 const large: Plan = { target: "ws-minifridge", title: "t", description: "x".repeat(500), steps: ["a", "b", "c"] }

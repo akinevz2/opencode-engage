@@ -1,5 +1,5 @@
 import type { TaskRecord } from "./operations"
-import type { JsonStorage } from "./state"
+import type { JsonStorage } from "../infra/state"
 
 export const TASK_PREFIX = "tasks/"
 

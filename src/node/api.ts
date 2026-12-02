@@ -1,4 +1,4 @@
-import type { Endpoint, EngageConfig } from "./config"
+import type { Endpoint } from "./machines"
 
 const CHAT_TIMEOUT_MS = 150_000
 const META_TIMEOUT_MS = 30_000
@@ -174,14 +174,14 @@ export async function chatJson<T>(
 
 /** Real tokenizer counts from the Unsloth API; null when the probe fails. */
 export async function countTokens(
-  config: EngageConfig,
+  endpoint: Endpoint,
   model: string,
   messages: ChatMessage[],
 ): Promise<number | null> {
   try {
-    const res = await fetch(`${config.minifridge.base}/v1/chat/count_tokens`, {
+    const res = await fetch(`${endpoint.base}/v1/chat/count_tokens`, {
       method: "POST",
-      headers: headers(config.minifridge.key),
+      headers: headers(endpoint.key),
       body: JSON.stringify({ model, messages }),
       signal: AbortSignal.timeout(META_TIMEOUT_MS),
     })
@@ -200,13 +200,13 @@ export interface ModelWindowInfo {
 
 /** Serving window (not the native one) — this is what the governor must budget against. */
 export async function modelWindow(
-  config: EngageConfig,
+  endpoint: Endpoint,
   model: string,
 ): Promise<ModelWindowInfo | null> {
   try {
     const res = await fetch(
-      `${config.minifridge.base}/v1/models/${encodeURIComponent(model)}`,
-      { headers: headers(config.minifridge.key), signal: AbortSignal.timeout(META_TIMEOUT_MS) },
+      `${endpoint.base}/v1/models/${encodeURIComponent(model)}`,
+      { headers: headers(endpoint.key), signal: AbortSignal.timeout(META_TIMEOUT_MS) },
     )
     if (!res.ok) return null
     const body = (await res.json()) as {
@@ -220,20 +220,21 @@ export async function modelWindow(
   }
 }
 
-/** Fire-and-forget warm load with a serving-window bump and a reasoning budget. */
+/** Fire-and-forget warm load with a serving-window bump and a reasoning
+ * budget — node-agnostic: the caller passes the node's endpoint. */
 export function warmup(
-  config: EngageConfig,
+  endpoint: Endpoint,
   model: string,
-  opts: { alongside?: boolean; maxSeqLength?: number } = {},
+  opts: { alongside?: boolean; maxSeqLength?: number; reasoningBudget?: number } = {},
 ): void {
-  fetch(`${config.minifridge.base}/api/inference/load`, {
+  fetch(`${endpoint.base}/api/inference/load`, {
     method: "POST",
-    headers: headers(config.minifridge.key),
+    headers: headers(endpoint.key),
     body: JSON.stringify({
       model_path: model,
       alongside: opts.alongside === true,
-      max_seq_length: opts.maxSeqLength ?? config.maxSeqLength,
-      reasoning_budget: config.reasoningBudget,
+      max_seq_length: opts.maxSeqLength ?? 16384,
+      reasoning_budget: opts.reasoningBudget ?? 3072,
     }),
   }).catch(() => {})
 }

@@ -1,6 +1,6 @@
-import type { EngageConfig } from "./config"
-import { countTokens, modelWindow, type ChatMessage } from "./unsloth"
-import type { EngageState } from "./state"
+import type { EngageConfig } from "../config"
+import { countTokens, modelWindow, type ChatMessage } from "../node/api"
+import type { EngageState } from "../infra/state"
 
 export type ContextStrategy = "frontload" | "budget"
 
@@ -71,7 +71,7 @@ export async function buildTaskMessages(
     windowTokens?: number
   },
 ): Promise<{ messages: ChatMessage[]; meta: PayloadMeta }> {
-  const measure = opts.measure ?? ((messages) => countTokens(config, state.active, messages))
+  const measure = opts.measure ?? ((messages) => countTokens(config.minifridge, state.active, messages))
   const budgetFraction = opts.budgetFraction ?? 0.8
   const outputBuffer = opts.outputBuffer ?? 3500
   const taskText = `${input.task} ${input.workdir}`
@@ -103,7 +103,7 @@ export async function buildTaskMessages(
   injected.push(`thread last ${coreThread.length}`, `sources ${coreSources.length}x${SNIPPET_CORE}`)
 
   const windowTokens =
-    opts.windowTokens ?? (await modelWindow(config, state.active))?.contextLength ?? config.maxSeqLength
+    opts.windowTokens ?? (await modelWindow(config.minifridge, state.active))?.contextLength ?? config.maxSeqLength
   const promptBudget = Math.round(windowTokens * budgetFraction) - outputBuffer
   const messages: ChatMessage[] = [...core]
 

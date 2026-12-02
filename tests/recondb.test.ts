@@ -6,7 +6,7 @@ import {
   addPath,
   removePath,
   recordResult,
-} from "../src/recondb"
+} from "../src/infra/recondb"
 
 describe("sqlite probe catalog", () => {
   test("seeds once and lists ranked paths", () => {
