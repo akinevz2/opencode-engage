@@ -16,7 +16,7 @@
       "version": "0.1.0",
       "bin": {
         "engage-tui": "./src/legacy.ts",
-        "fleet-manager": "./src/fleet/main.tsx",
+        "engage-panel": "./src/panel/main.tsx",
       },
       "dependencies": {
         "@opentui/core": "latest",
