@@ -47,8 +47,9 @@ export function checkSessionFocus(): string {
   return `mismatch notified (focused "${focusedTitle}")`
 }
 
-/** Finds the opencode chat client's winid: prefers the session's captured
- * chat window (notification machinery), falls back to the first "OC |" title.
+/** Finds the opencode chat client's winid: the CALLER's session window first
+ * (authoritative), then the global capture (last-typed-in session), then the
+ * first "OC |" title — a heuristic, not an identity.
  * Scans every tag — the chat may live on a hidden one. */
 export function findOpencodeClient(preferred?: string | null): string | null {
   const winids = new Set<string>()
@@ -60,7 +61,7 @@ export function findOpencodeClient(preferred?: string | null): string | null {
   for (const match of viewedDump.match(/0x[0-9a-f]+/g) ?? []) winids.add(match)
   let capture: string | null = null
   try {
-    preferred = readFileSync("/tmp/opencode/notifications/chat-winid", "utf8").trim() || null
+    capture = readFileSync("/tmp/opencode/notifications/chat-winid", "utf8").trim() || null
   } catch {
     capture = null
   }

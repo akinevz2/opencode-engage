@@ -10,7 +10,7 @@ import { loadState, normalize, saveState } from "../src/infra/state"
 import { clientAlive } from "../src/registry/placement"
 
 try {
-  const fragment = readFileSync(`${homedir()}/.local/share/exports.d/opencode.env`, "utf8")
+  const fragment = readFileSync(`${homedir()}/.config/exports.d/opencode.env`, "utf8")
   for (const line of fragment.split("\n")) {
     const m = line.match(/^([A-Z_]+)=(.*)$/)
     if (m && !process.env[m[1]]) process.env[m[1]] = m[2]

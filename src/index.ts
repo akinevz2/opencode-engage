@@ -1,3 +1,4 @@
+import { homedir } from "node:os"
 import { Plugin } from "@opencode/plugin"
 import { resolveConfig, type EngageConfig, type EngageOptions } from "./config"
 import { runDelegate, compactMemory } from "./engine/delegate"
@@ -124,6 +125,10 @@ export default Plugin.define({
     let configError: string | null = null
     let db: ReconDb | null = null
     let dbError: string | null = null
+    // the db path never depends on the API keys: extracted separately so
+    // config_set/config_get work even when the full config fails to resolve
+    const engageDbPath = (c as unknown as { options?: EngageOptions }).options?.engageDbPath
+      ?? `${homedir()}/.local/state/opencode-engage/engage.db`
     try {
       config = resolveConfig((c as unknown as { options?: EngageOptions }).options ?? {})
     } catch (e) {
@@ -659,7 +664,6 @@ export default Plugin.define({
         }, ["machines"]),
         options: { namespace: "engage", codemode: true },
         execute: async ({ machines }, context) => {
-          if (!config) return ok(`not configured: ${configError}`)
           const list = Array.isArray(machines) ? (machines as { address?: string; port?: number; token?: string; preferredModel?: string; miniModel?: string; models?: unknown }[]) : []
           const probed: MachineConfig[] = []
           for (const m of list.slice(0, 4)) {
@@ -681,12 +685,21 @@ export default Plugin.define({
             }
             probed.push(machine)
           }
-          saveStoredConfig({ machines: probed }, config.engageDbPath)
+          saveStoredConfig({ machines: probed }, engageDbPath)
+          // the stored machines may complete the config (the stored config
+          // wins over env/defaults): re-resolve so the rest of the flow uses
+          // the refreshed configuration
+          try {
+            config = resolveConfig((c as unknown as { options?: EngageOptions }).options ?? {})
+            configError = null
+          } catch (e) {
+            configError = (e as Error).message
+          }
           // the operator confirmed the connections — the panel + consoles
           // spawn NOW when a workspace is open (the confirmation contract)
           const state = await getState()
           let spawnDetail = ""
-          if (state.project?.tag && tagExists(state.project.tag)) {
+          if (config && state.project?.tag && tagExists(state.project.tag)) {
             await pruneConsoles(state, storage)
             const consoles = await ensureFleetConsoles(config, state, storage)
             spawnDetail = consoles.length
@@ -705,8 +718,7 @@ export default Plugin.define({
         input: schema({}),
         options: { namespace: "engage", codemode: true },
         execute: async () => {
-          if (!config) return ok(`not configured: ${configError}`)
-          return ok(JSON.stringify(readStoredConfig(config.engageDbPath) ?? { machines: [] }, null, 2))
+          return ok(JSON.stringify(readStoredConfig(engageDbPath) ?? { machines: [] }, null, 2))
         },
       })
       editor.add({
@@ -746,7 +758,11 @@ export default Plugin.define({
           return ok(await withWorkspaceLock(
             storage,
             async () => {
-              const result = await beginProject(name ? String(name) : undefined, state.sessionAgentWinid ?? null, storage)
+              // the session-correlated main winid: this session's own agent
+              // window, not a machine-wide "last typed into" value
+              const mainsWinid = Object.entries(state.fleet.mains ?? {})
+                .find(([, m]) => m.sessionID === String(context.sessionID))?.[0]
+              const result = await beginProject(name ? String(name) : undefined, mainsWinid ?? state.sessionAgentWinid ?? null, storage)
               if (name) {
                 state.project = { name: String(name), tag: result.tag, startedAt: new Date().toISOString(), winid: result.opencode ?? undefined }
                 state.brief = state.brief ?? { goal: String(name), systems: [], constraints: [] }

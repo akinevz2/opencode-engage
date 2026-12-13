@@ -135,8 +135,10 @@ export async function beginProject(
   detail: string
 }> {
   const guard = checkSessionFocus()
-  // the session's OWN agent window: the recorded project winid wins over the
-  // capture heuristic — a newly launched opencode project is NOT this session
+  // the session's OWN agent window: the caller-provided session winid wins
+  // over the capture heuristic — the capture names the last session the user
+  // typed into, not necessarily this one; a newly launched opencode project
+  // is NOT this session
   const opencode = findOpencodeClient(sessionWinid ?? null)
   const tag = sanitizeTag(name || "engage")
   if (hc(["add", tag]) === null) {
