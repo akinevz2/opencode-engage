@@ -91,26 +91,41 @@ export function fleetSpecFor(roles: TagRoles, panelFraction = 0.18): LayoutSpec 
  *  main agent's — the delegation surface lives in front of the
  *  operator (send over the IPC, watch the screen). The read-only mini
  *  consoles stay as hidden tabs in the leftover frame. */
-export function workerSpecFor(roles: TagRoles, panelFraction = 0.18): LayoutSpec {
-  // no interact consoles → the legacy composition exactly
-  if (roles.interact.length === 0) return fleetSpecFor(roles)
-  const consoles = roles.consoles.map((w) => w.trim())
-  const interact = roles.interact.map((w) => w.trim())
+/** The WORKER WORKSPACE composition — the operator-encoded contract:
+ *
+ *   left narrow frame:  the ORCHESTRATOR, alone (the always-accessible
+ *                       sidebar; the operator's focus lives here)
+ *   right main area:    split in two —
+ *     top frame:        the engage control panel (quick subagent
+ *                       management)
+ *     larger frame:     the tabbed display of every subagent worker
+ *                       (the interact delegate TUIs + the read-only
+ *                       mini consoles stacked as tabs)
+ *
+ * No workers → the legacy composition (no silent behavior change). */
+export function workerSpecFor(roles: TagRoles, sidebarFraction = 0.3264, panelFraction = 0.2792): LayoutSpec {
+  if (roles.interact.length === 0 && roles.consoles.length === 0 && roles.extra.length === 0) {
+    return fleetSpecFor(roles)
+  }
+  const workers = [...roles.interact, ...roles.consoles, ...roles.extra].map((w) => w.trim())
   const mains = roles.mains.map((w) => w.trim())
-  const top: LayoutSpec = { kind: "clients", max: true, clients: roles.panel ? [roles.panel] : [] }
-  const workerFrame: LayoutSpec = { kind: "clients", max: false, clients: interact }
-  const right: LayoutSpec =
-    consoles.length > 0
-      ? { kind: "split", split: "vertical", fraction: 0.5, focus: 0, children: [workerFrame, { kind: "clients", max: true, clients: consoles }] }
-      : workerFrame
-  const bottom: LayoutSpec = {
+  const sidebar: LayoutSpec = { kind: "clients", max: true, clients: mains }
+  const panelFrame: LayoutSpec = { kind: "clients", max: true, clients: roles.panel ? [roles.panel] : [] }
+  const workerTabs: LayoutSpec = { kind: "clients", max: true, clients: workers }
+  const mainArea: LayoutSpec = {
+    kind: "split",
+    split: "vertical",
+    fraction: panelFraction,
+    focus: 1,
+    children: [panelFrame, workerTabs],
+  }
+  return {
     kind: "split",
     split: "horizontal",
-    fraction: 0.5,
+    fraction: sidebarFraction,
     focus: 0,
-    children: [{ kind: "clients", max: true, clients: mains }, right],
+    children: [sidebar, mainArea],
   }
-  return { kind: "split", split: "vertical", fraction: panelFraction, focus: 1, children: [top, bottom] }
 }
 
 /** HEAL: classify the tag's live windows, recompose the contract, apply

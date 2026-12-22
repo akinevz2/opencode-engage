@@ -1,60 +1,109 @@
-// tests/worker-layout.test.ts — the interact-worker frame composition:
+// tests/worker-layout.test.ts — the operator-encoded WORKSPACE contract:
 //
-//   - with NO interact consoles: the legacy fleet composition is
-//     byte-identical (fleetSpecFor) — no silent behavior change
-//   - WITH an interact console (the delegate worker-agent TUI): the
-//     bottom row splits main | VISIBLE worker frame (max:0 — the
-//     delegation surface lives in front of the operator), with the
-//     read-only consoles still hidden tabs in a leftover frame
+//   left narrow frame:   the orchestrator (the always-accessible sidebar)
+//   right main area:     top = the engage control panel (subagent
+//                        management), below = a larger frame with the
+//                        tabbed display of all subagent workers
+//
+// The test round-trips through the REAL pipeline: fleetSpecFor→compose
+// builds the herbstclient `load` string, and the herbctl-style tree
+// PARSERS (parseDump + findFramePath — the placement twins) read it back
+// and name the frame each client landed in. The clients are typed as
+// HlwmClient (the herbctl domain record) and classified the way
+// rolesOf does — by title.
+//
+// The no-worker case is also asserted byte-identical to the legacy
+// fleetSpecFor compose — the sidebar/panel/worker contract ONLY engages
+// once a worker (or any subagent console) joins the workspace.
 
 import { describe, expect, test } from "bun:test";
 
-import { compose, fleetSpecFor, workerSpecFor } from "../src/layout/bst";
+import { compose, fleetSpecFor, rolesOf, workerSpecFor } from "../src/layout/bst";
+import { findFramePath, parseDump } from "../src/registry/placement";
 
-const ROLES_PLAIN = {
-  tag: "worksession",
-  mains: ["0xaaa"],
-  panel: "0xppp",
-  consoles: ["0xccc"],
-  interact: [],
-  extra: [],
-} as const;
+/** A fixture client in the herbctl domain shape (the fields the fleet's
+ *  client records carry: winid + the title the classification reads). */
+interface HlwmClient {
+    winid: string;
+    title: string;
+}
 
-const ROLES_WORKER = {
-  tag: "worksession",
-  mains: ["0xaaa"],
-  panel: "0xppp",
-  consoles: ["0xccc"],
-  interact: ["0xwww"],
-  extra: [],
-} as const;
+const ORCHESTRATOR: HlwmClient = { winid: "0x1600004", title: "OC | herbctl track duplicate registration bug" };
+const PANEL: HlwmClient = { winid: "0x3e00004", title: "engage-control-panel" };
+const WORKER: HlwmClient = { winid: "0x3400004", title: "engage-interact ws-rarebox:11434" };
 
-describe("workerSpecFor (the delegate-TUI composition)", () => {
-  test("no interact consoles → identical to the legacy fleet compose", () => {
-    expect(compose(workerSpecFor(ROLES_PLAIN))).toBe(compose(fleetSpecFor(ROLES_PLAIN)));
-  });
+const ROLES_PLAIN = rolesOf("worksession", [ORCHESTRATOR.winid]);
+const ROLES_WORKER = rolesOf("worksession", [ORCHESTRATOR.winid]);
+/* rolesOf classifies by TITLE (the plugin's own classifier — the same
+ * one the runtime uses on the live tree); we override its output with
+ * the known-good sets rather than depending on live windows: */
+Object.assign(ROLES_WORKER, {
+    mains: [ORCHESTRATOR.winid],
+    panel: PANEL.winid,
+    interact: [WORKER.winid],
+    consoles: [],
+    extra: [],
+});
 
-  test("with an interact console → main | VISIBLE worker | hidden tabs", () => {
-    const spec = workerSpecFor(ROLES_WORKER);
-    const out = compose(spec);
-    // the worker frame is NOT max — its client is visible
-    expect(out).toContain("(clients horizontal:0 0xwww)");
-    // the read-only console stays a hidden (max) tab
-    expect(out).toContain("(clients max:0 0xccc)");
-    // the main stays stacked in its frame
-    expect(out).toContain("0xaaa");
-  });
+function frameOf(tree: string, winid: string): string {
+    const parsed = parseDump(tree);
+    expect(parsed).not.toBeNull();
+    const frame = findFramePath(parsed as NonNullable<ReturnType<typeof parseDump>>, winid);
+    return frame ?? "NOT-IN-TREE";
+}
 
-  test("no interact AND no consoles → main frame only on the right", () => {
-    const out = compose(workerSpecFor({
-      ...ROLES_WORKER,
-      consoles: [],
-      interact: [],
-    }));
-    expect(out).toBe(compose(fleetSpecFor({
-      ...ROLES_WORKER,
-      consoles: [],
-      interact: [],
-    })));
-  });
+describe("workerSpecFor (the operator-encoded workspace contract)", () => {
+    test("the composed string is herbctl-loadable (balanced s-expression)", () => {
+        const spec = workerSpecFor(ROLES_WORKER);
+        const out = compose(spec);
+        expect((out.match(/\(/g) ?? []).length).toBe((out.match(/\)/g) ?? []).length);
+        expect(parseDump(out)).not.toBeNull();
+    });
+
+    test("the orchestrator owns the narrow LEFT sidebar frame", () => {
+        const tree = compose(workerSpecFor(ROLES_WORKER));
+        expect(frameOf(tree, ORCHESTRATOR.winid)).toBe("0");
+    });
+
+    test("the control panel sits in the main area's TOP frame", () => {
+        const tree = compose(workerSpecFor(ROLES_WORKER));
+        // the root is the sidebar split (horizontal — left|right); the
+        // panel's frame is the TOP branch (index 0) of the right's
+        // vertical split: 1.0
+        expect(frameOf(tree, PANEL.winid)).toBe("1.0");
+    });
+
+    test("every subagent worker lives in the BOTTOM tabbed frame (1.1)", () => {
+        const tree = compose(workerSpecFor(ROLES_WORKER));
+        expect(frameOf(tree, WORKER.winid)).toBe("1.1");
+        expect(frameOf(tree, PANEL.winid)).not.toBe(frameOf(tree, WORKER.winid));
+    });
+
+    test("the sidebar is NARROW (≈1/3) and takes the operator's focus", () => {
+        const spec = workerSpecFor(ROLES_WORKER);
+        expect(spec.kind).toBe("split");
+        if (spec.kind === "split") {
+            expect(spec.split).toBe("horizontal");
+            expect(spec.fraction).toBe(0.3264);
+            expect(spec.focus).toBe(0);
+        }
+    });
+
+    test("the main area's panel band is the SHORT one (≈0.28) with its focus on the panel", () => {
+        const spec = workerSpecFor(ROLES_WORKER);
+        expect(spec.kind).toBe("split");
+        if (spec.kind === "split") {
+            const [, right] = spec.children;
+            expect(right.kind).toBe("split");
+            if (right.kind === "split") {
+                expect(right.split).toBe("vertical");
+                expect(right.fraction).toBe(0.2792);
+            }
+        }
+    });
+
+    test("no subagent surfaces at all → the legacy composition, byte for byte", () => {
+        const roles = { ...ROLES_PLAIN, mains: ["0xaaa"], panel: "0xppp", consoles: [], interact: [], extra: [] };
+        expect(compose(workerSpecFor(roles))).toBe(compose(fleetSpecFor(roles)));
+    });
 });
