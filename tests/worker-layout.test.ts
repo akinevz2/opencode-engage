@@ -55,21 +55,28 @@ function frameOf(tree: string, winid: string): string {
     return frame ?? "NOT-IN-TREE";
 }
 
+/** compose + the fixture-null guard: the fixture roles always form the
+ *  shape; a composition-less fixture is the test's own failure. */
+function composeOf(roles: typeof ROLES_WORKER): string {
+    const spec = workerSpecFor(roles);
+    if (!spec) throw new Error("the fixture roles cannot form the workspace shape");
+    return compose(spec);
+}
+
 describe("workerSpecFor (the operator-encoded workspace contract)", () => {
     test("the composed string is herbctl-loadable (balanced s-expression)", () => {
-        const spec = workerSpecFor(ROLES_WORKER);
-        const out = compose(spec);
+        const out = composeOf(ROLES_WORKER);
         expect((out.match(/\(/g) ?? []).length).toBe((out.match(/\)/g) ?? []).length);
         expect(parseDump(out)).not.toBeNull();
     });
 
     test("the orchestrator owns the narrow LEFT sidebar frame", () => {
-        const tree = compose(workerSpecFor(ROLES_WORKER));
+        const tree = composeOf(ROLES_WORKER);
         expect(frameOf(tree, ORCHESTRATOR.winid)).toBe("0");
     });
 
     test("the control panel sits in the main area's TOP frame", () => {
-        const tree = compose(workerSpecFor(ROLES_WORKER));
+        const tree = composeOf(ROLES_WORKER);
         // the root is the sidebar split (horizontal — left|right); the
         // panel's frame is the TOP branch (index 0) of the right's
         // vertical split: 1.0
@@ -77,13 +84,14 @@ describe("workerSpecFor (the operator-encoded workspace contract)", () => {
     });
 
     test("every subagent worker lives in the BOTTOM tabbed frame (WORKAREA_INDEX)", () => {
-        const tree = compose(workerSpecFor(ROLES_WORKER));
+        const tree = composeOf(ROLES_WORKER);
         expect(frameOf(tree, WORKER.winid)).toBe("1.1");
         expect(frameOf(tree, PANEL.winid)).not.toBe(frameOf(tree, WORKER.winid));
     });
 
     test("the sidebar is NARROW (≈1/3) and takes the operator's focus", () => {
         const spec = workerSpecFor(ROLES_WORKER);
+        if (!spec) throw new Error("the fixture roles cannot form the shape");
         expect(spec.kind).toBe("split");
         if (spec.kind === "split") {
             expect(spec.split).toBe("horizontal");
@@ -94,6 +102,7 @@ describe("workerSpecFor (the operator-encoded workspace contract)", () => {
 
     test("the main area's panel band is the SHORT one (≈0.28) with its focus on the panel", () => {
         const spec = workerSpecFor(ROLES_WORKER);
+        if (!spec) throw new Error("the fixture roles cannot form the shape");
         expect(spec.kind).toBe("split");
         if (spec.kind === "split") {
             const [, right] = spec.children;
@@ -106,12 +115,16 @@ describe("workerSpecFor (the operator-encoded workspace contract)", () => {
     });
 
     test("the work-area index is STABLE at WORKAREA_INDEX regardless of occupancy", () => {
-        const empty = workerSpecFor({ ...ROLES_WORKER, consoles: [], interact: [], extra: [] });
-        const withWorker = workerSpecFor(ROLES_WORKER);
-        const withWorkerAndMonitor = workerSpecFor({
+        const guard = (spec: ReturnType<typeof workerSpecFor>): ReturnType<typeof workerSpecFor> & object => {
+            if (!spec) throw new Error("the fixture roles cannot form the shape");
+            return spec;
+        };
+        const empty = guard(workerSpecFor({ ...ROLES_WORKER, consoles: [], interact: [], extra: [] }));
+        const withWorker = guard(workerSpecFor(ROLES_WORKER));
+        const withWorkerAndMonitor = guard(workerSpecFor({
             ...ROLES_WORKER,
             consoles: ["0xccc"],
-        });
+        }));
         // the empty frame for the workers keeps the path; an absent PANEL
         // keeps its own frame too
         for (const spec of [empty, withWorker, withWorkerAndMonitor]) {
@@ -129,6 +142,6 @@ describe("workerSpecFor (the operator-encoded workspace contract)", () => {
     });
 
     test("the degenerate case (no clients at all) yields null — the shape cannot be formed", () => {
-        expect(workerSpecFor({ tag: "x", mains: [], panel: undefined, consoles: [], interact: [], extra: [] })).toBeNull();
+        expect(workerSpecFor({ tag: "x", mains: [], panel: null, consoles: [], interact: [], extra: [] })).toBeNull();
     });
 });

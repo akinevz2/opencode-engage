@@ -140,7 +140,11 @@ export function workerSpecFor(roles: TagRoles, sidebarFraction = 0.3264, panelFr
  *  re-framed, not killed. */
 export function heal(tag: string, knownMains: Iterable<string> = []): { ok: boolean; roles: TagRoles } {
   const roles = rolesOf(tag, knownMains)
-  const ok = apply(tag, workerSpecFor(roles))
+  const spec = workerSpecFor(roles)
+  // the degenerate shape (no orchestrator, no panel, no workers) cannot
+  // be composed — the heal reports it rather than loading nothing
+  if (!spec) return { ok: false, roles }
+  const ok = apply(tag, spec)
   return { ok, roles }
 }
 

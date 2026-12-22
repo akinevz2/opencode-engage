@@ -725,7 +725,8 @@ export default Plugin.define({
             // console into the tab list; the worker compose re-frames it)
             const { apply } = await import("./layout/bst")
             const roles = rolesOf(tag, mainsList(state))
-            apply(tag, workerSpecFor(roles))
+            const workerSpec = workerSpecFor(roles)
+            if (workerSpec) apply(tag, workerSpec)
           }
           await save(state)
           void reportToDaemon({ kind: "refresh" })
