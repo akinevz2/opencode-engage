@@ -7,6 +7,7 @@ import { applyOperations } from "./engine/patcher"
 import { resolveSafe } from "./engine/patcher"
 import { ensureMonitor } from "./panel/window"
 import { beginProject, adoptPrompt, closeWorkspace, joinWorkspace } from "./workspace/tag"
+import { focusedOpencodeClient } from "./editor/client"
 import { withWorkspaceLock } from "./workspace/lock"
 import { tagExists } from "./registry/placement"
 import { reportToDaemon } from "./ipc/socket"
@@ -1104,8 +1105,17 @@ export default Plugin.define({
           // /engage ALWAYS constructs a new project workspace: collapse,
           // fresh tag, observer — the previous project's tag is set aside by
           // the collapse and its record is superseded by the adoption below.
+          // THE IDENTITY AT THE BOUNDARY: the user just typed into THIS
+          // session's TUI, so the focused OC-titled client is this
+          // session's window — authoritative. The PERSISTED
+          // sessionAgentWinid is cross-session state: a stale record from a
+          // superseded project names a DIFFERENT session's window and the
+          // setup then moves the wrong opencode client onto the fresh tag
+          // (the wrong-window regression). Prefer the focus; never trust an
+          // unvalidated persisted winid.
+          const boundaryWinid = focusedOpencodeClient() ?? null
           const existing = await getState()
-          const result = await beginProject(phrase || undefined, existing.sessionAgentWinid ?? null)
+          const result = await beginProject(phrase || undefined, boundaryWinid)
           existing.sessionAgentWinid = result.opencode ?? existing.sessionAgentWinid
           existing.project = null // supersede: the adoption re-records it
           await adoptPrompt(existing, save, phrase)

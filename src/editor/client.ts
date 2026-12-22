@@ -3,7 +3,7 @@
 import { readFileSync } from "node:fs"
 import { emitEvent } from "../infra/events"
 import { notifyProposal } from "../infra/notify"
-import { hc } from "../registry/placement"
+import { hc, focusedWinid } from "../registry/placement"
 
 export interface SessionIdentity {
   winid: string
@@ -22,6 +22,19 @@ export function sessionIdentity(): SessionIdentity | null {
   } catch {
     return null
   }
+}
+
+/** The FOCUS identity at a trigger boundary: the focused client when it is
+ *  an opencode chat window — THE authoritative "this session's window" the
+ *  instant the user submitted (they typed into it). Persisted session
+ *  window ids are cross-session state and must never be trusted over the
+ *  focus at the boundary. Null when focus is not an opencode window
+ *  (headless/degraded — callers fall back). */
+export function focusedOpencodeClient(): string | null {
+  const focused = focusedWinid()
+  if (!focused) return null
+  const title = hc([`attr`, `clients.${focused}.title`]) ?? ""
+  return /^OC /.test(title) ? focused : null
 }
 
 /**
