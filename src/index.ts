@@ -1136,7 +1136,13 @@ export default Plugin.define({
           await save(existing)
           await c.session.prompt({
             sessionID,
-            text: `Engage phrase received: "${phrase}". A fresh project workspace "${result.tag}" is live with the observer tiled beside you (the previous project's record was superseded. Other opencode sessions are independent — NEVER move or restash their windows; this engage workspace belongs to this session only. Interpret the phrase for the engage engine: "maximum resources" means use the full local model rotation aggressively (both hosts), keep context budget-balanced, and minimise any remote-model dependency. Parse the request portion and act on it with the engage tools, proposing a plan first when the task is non-trivial.`,
+            // THE PASS-THROUGH: the workspace setup (the observer, the tag,
+            // the adoption) is the command's side effect and speaks for
+            // itself — the agent receives prompt.text (the phrase, the
+            // command keyword already stripped by opencode) UNMODIFIED: no
+            // keyword envelope, no engine instructions; interpretation
+            // stays with the agent, the way the user wrote it.
+            text: prompt.text,
             delivery,
           })
         },
