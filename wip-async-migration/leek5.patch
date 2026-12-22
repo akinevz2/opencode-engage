@@ -1,0 +1,2262 @@
+diff --git a/packages/engage-tui/src/panel/app.tsx b/packages/engage-tui/src/panel/app.tsx
+index 8e209bb..428bf8c 100644
+--- a/packages/engage-tui/src/panel/app.tsx
++++ b/packages/engage-tui/src/panel/app.tsx
+@@ -1,327 +1,90 @@
+-/** The engage control panel: an interactive WM-level element — LARGE BUTTONS
+- * for the fleet's inference nodes (one per node); interacting with a node
+- * focuses its engage-console window. The panel never spawns windows (the
+- * plugin owns the console lifecycle).
++/** The engage control panel — REACTIVE, TINY: the session title, a box of
++ * the currently engaged connections, and a left-aligned button to hand
++ * focus back to the orchestrator. Everything else lives in the contract
++ * (./contract.ts): the store IS the plugin boundary.
+  *
+  * JSX discipline: EVERY <text> has a SINGLE-expression child — mixing
+  * expressions with literal children breaks the Solid universal template
+- * ("orphan text" crash kills the reactive tree and with it all input).
+- *
+- * Focusing a console spawns a dunstify notification whose DEFAULT action —
+- * plain click, no context menu — returns focus to the MOST RECENTLY USED
+- * main agent window. Feedback is transient dunstify only; no keybind bar. */
+-import { createSignal, For, onCleanup, onMount, onError, Show } from "solid-js"
+-import { useRenderer } from "@opentui/solid"
+-import { logger } from "../../../../src/infra/log"
+-import { nodeKey, readMachines, connectEngageSocket, liveState, subscribeLive, type FleetMachine, type FleetRecord, type MainsRecord } from "./nodes"
+-import { clientAlive, emitHook, focusClient, findMainAgentCandidates } from "./hlwm"
+-import { ConfigModal } from "./config-modal"
+-
+-type Entry = {
+-  machine: FleetMachine
+-  key: string
+-}
++ * ("orphan text" crash kills the reactive tree and with it all input). */
++import { For, Show } from "solid-js"
++import { attachLive, createPanelStore, reportFocusOrchestrator, type PanelStore } from "./contract"
+ 
+ const COLORS = {
+-  ok: "#73d216",
+-  down: "#ef2929",
+-  dim: "#555753",
++  // the background is TRANSPARENT (the alacritty window composits the WM
++  // backdrop — no opaque block in the frame)
+   fg: "#eeeeec",
++  dim: "#555753",
+   accent: "#729fcf",
+-  role: "#ad7fa8",
+-  warn: "#fce94f",
+-}
+-
+-function roleText(machine: FleetMachine): string {
+-  if (machine.assignedRole) return `${machine.assignedRole} · ${machine.assignedModel ?? "no model"}`
+-  if (machine.role === "planner") return "planner/reviewer (legacy)"
+-  if (machine.role === "implementer") return "implementer (legacy)"
+-  return "unassigned"
+-}
+-
+-function statusText(entry: Entry): string {
+-  const s = liveState().statuses[entry.key]
+-  if (!s) return "…"
+-  if (!s.reachable) return "DOWN"
+-  return [s.latencyMs != null ? `${s.latencyMs}ms` : "", s.loadedCount > 0 ? `${s.loadedCount} loaded` : `${s.modelCount} models`]
+-    .filter(Boolean)
+-    .join(" · ")
+-}
+-
+-/** The console record for a node (written by the plugin's console module). */
+-function consoleWinid(record: () => FleetRecord, key: string): string | null {
+-  const rec = record()[key]
+-  return rec && clientAlive(rec.winid) ? rec.winid : null
+-}
+-
+-/** dunstify fire-and-forget (transient feedback; no keybind bar). */
+-function notify(summary: string, body: string, ms = 5000): void {
+-  const { spawn } = require("node:child_process") as typeof import("node:child_process")
+-  const child = spawn("dunstify", ["-t", String(ms), summary, body], { detached: true, stdio: "ignore" })
+-  child.unref()
+-}
+-
+-/** The focus-back notification: ONE instance (dunstify replace-id — a
+- * second console click replaces the first, never stacks). It AUTO-DISMISSES
+- * when the destination is manually refocused: the daemon relays hlwm's
+- * focus_changed hook over the socket; focus moving away from the notified
+- * console closes it. */
+-let notifId: string | null = null
+-let notifiedConsole: string | null = null
+-
+-function notifyFocusBack(node: string, winid: string, onFocusBack: () => void): void {
+-  const { spawn } = require("node:child_process") as typeof import("node:child_process")
+-  const args = [
+-    ...(notifId ? ["-r", notifId] : []),
+-    "-p", "-t", "0",
+-    "-A", "default,Back to the main agent",
+-    "engage control panel",
+-    `${node} console focused — click to return to the main agent`,
+-  ]
+-  const child = spawn("dunstify", args, { stdio: ["ignore", "pipe", "ignore"] })
+-  child.stdout?.on("data", (chunk: Buffer) => {
+-    notifId = chunk.toString("utf8").trim() || null
+-  })
+-  child.unref()
+-  notifiedConsole = winid
+-  void onFocusBack
+-}
+-
+-/** The daemon's focus relay: focus moving to a DIFFERENT window (manual
+- * refocus anywhere) dismisses the outstanding notification. */
+-function onFocusRelay(winid: string): void {
+-  if (!notifId || !notifiedConsole) return
+-  if (winid === notifiedConsole) return
+-  const { spawn } = require("node:child_process") as typeof import("node:child_process")
+-  const child = spawn("dunstctl", ["close", notifId], { detached: true, stdio: "ignore" })
+-  child.unref()
+-  notifId = null
+-  notifiedConsole = null
+-}
+-
+-/** The plugin CLI (for panel-invoked verbs like heal / session-close). */
+-function cliCandidates(): string[] {
+-  const env = process.env.OPENCODE_ENGAGE_REPO
+-  return [
+-    ...(env ? [`${env}/src/cli.ts`] : []),
+-    `${process.env.HOME}/dots/opencode/.local/share/opencode-engage/src/cli.ts`,
+-    `${process.env.HOME}/development/system/opencode-engage/src/cli.ts`,
+-  ]
+-}
+-
+-/** Spawns a plugin CLI verb detached (fire-and-forget; the CLI logs to the
+- * event stream). */
+-function runCliVerb(verb: string, ...args: string[]): void {
+-  const { spawn } = require("node:child_process") as typeof import("node:child_process")
+-  const { existsSync } = require("node:fs") as typeof import("node:fs")
+-  const cli = cliCandidates().find((p) => existsSync(p))
+-  if (!cli) {
+-    notify("engage control panel", "plugin CLI not found")
+-    return
+-  }
+-  // stderr/stdout collect into the engage log — a dead verb is observable
+-  const { openSync } = require("node:fs") as typeof import("node:fs")
+-  const { logger } = require("../../../../src/infra/log") as typeof import("../../../../src/infra/log")
+-  const logFd = logger.logStderrFd()
+-  const child = spawn("bun", ["run", cli, verb, ...args], { detached: true, stdio: ["ignore", logFd, logFd] })
+-  child.unref()
+-}
+-
+-/** The heal button: a NOOP when the workspace is undisturbed since the last
+- * setup/tidy — the dirty flag arrives over the engage socket (the daemon
+- * keeps it; the plugin reports busy/clean around its own loads). */
+-function healIfDisturbed(dirty: boolean, since: string): void {
+-  if (!dirty) {
+-    notify("engage control panel", `workspace undisturbed since ${since.slice(11, 19)} — nothing to heal`)
+-    return
+-  }
+-  runCliVerb("heal")
+-}
+-
+-/** Focus-back target: the MOST RECENTLY USED main agent window — the mains
+- * registry arrives over the engage socket; falls back to any OC window. */
+-function mainAgentMru(mains: MainsRecord): string | null {
+-  const ranked = Object.entries(mains)
+-    .filter(([winid]) => clientAlive(winid))
+-    .sort((a, b) => (b[1].lastFocusedAt ?? "").localeCompare(a[1].lastFocusedAt ?? ""))
+-  if (ranked[0]) return ranked[0][0]
+-  return findMainAgentCandidates()[0] ?? null
++  ok: "#73d216",
+ }
+ 
+-export const Panel = () => {
+-  const renderer = useRenderer()
+-  // interaction + lifecycle signals COLLECT to the engage log (debug level)
+-  const trace = (msg: string) => logger.debug("panel", msg)
+-  trace("panel constructed")
+-  // Solid error boundary: render-effect throws surface HERE first
+-  onError((err) => {
+-    logger.error("panel", `RENDER ERROR: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`)
+-  })
+-
+-  const [entries, setEntries] = createSignal<Entry[]>([])
+-  const [record, setRecord] = createSignal<FleetRecord>(liveState().consoles)
+-  const [mains, setMains] = createSignal<MainsRecord>(liveState().mains)
+-  const [layout, setLayout] = createSignal(liveState().layout)
+-  const [selection, setSelection] = createSignal(0)
+-  const [configOpen, setConfigOpen] = createSignal(false)
+-
+-  // the socket is the data channel: snapshot on connect, updates on change;
+-  // config-changed/refresh re-read the MACHINE STORE; focus relays dismiss
+-  // the outstanding notification
+-  let lastFocusRelay: string | null = null
+-  subscribeLive((kind) => {
+-    const focused = liveState().focusedWinid
+-    if (focused && focused !== lastFocusRelay) {
+-      lastFocusRelay = focused
+-      onFocusRelay(focused)
+-    }
+-    setRecord({ ...liveState().consoles })
+-    setMains({ ...liveState().mains })
+-    setLayout({ ...liveState().layout })
+-    if (kind === "config-changed" || kind === "refresh" || kind === "snapshot") {
+-      refreshRegistry()
+-    }
+-  })
+-
+-  const refreshRegistry = () => {
+-    const machines = readMachines()
+-    const current = new Map(entries().map((e) => [e.key, e]))
+-    const next: Entry[] = machines.map((machine) => {
+-      const key = nodeKey(machine)
+-      const existing = current.get(key)
+-      if (existing) return { ...existing, machine }
+-      return { machine, key }
+-    })
+-    setEntries(next)
+-    if (selection() >= next.length) setSelection(Math.max(0, next.length - 1))
++/** A single engaged connection: `● model — node`. The dot carries the
++ * placement state (green when the console is placed, dim when pending). */
++const ConnectionRow = (props: { index: number; model: string | null; node: string; winid: string | null }) => (
++  <text
++    fg={props.winid ? COLORS.ok : COLORS.dim}
++    marginRight={1}
++  >{`${props.index + 1}. ${props.model ?? "— (no model registered)"} · ${props.node}`}</text>
++)
++
++/** The panel: no keyboard, no machine store, no polling — the store is the
++ * whole contract, the button is the whole action surface. */
++export const Panel = (props: { store?: PanelStore }) => {
++  // tests inject a store; the default path attaches the live transport
++  let store: PanelStore
++  if (props.store) {
++    store = props.store
++  } else {
++    store = createPanelStore()
++    attachLive(store)
+   }
+-
+-  onMount(() => {
+-    trace("panel MOUNTED (onMount fired)")
+-    void connectEngageSocket()
+-    refreshRegistry()
+-    void connectEngageSocket()
+-  })
+-
+-  /** The interaction verb: focus the node's engage-console. The plugin owns
+-   * spawning — a node without a console is a readout, not an action. */
+-  const focusConsole = (index: number) => {
+-    const entry = entries()[index]
+-    if (!entry) return
+-    setSelection(index)
+-    const winid = consoleWinid(record, entry.key)
+-    if (!winid) {
+-      notify("engage control panel", `${entry.key}: no console — the plugin spawns consoles on workspace prep`)
+-      return
+-    }
+-    emitHook("engage_panel_focus", entry.key, winid)
+-    if (!focusClient(winid)) {
+-      notify("engage control panel", `focus failed for ${winid}`)
+-      return
+-    }
+-    // the default action (plain click) hands focus back to the most
+-    // recently used main agent window
+-    notifyFocusBack(entry.key, winid, () => {
+-      const main = mainAgentMru(mains())
+-      if (main) focusClient(main)
+-    })
+-  }
+-
+-  // NO KEYBOARD SHORTCUTS: every interaction is a focusable/clickable
+-  // element — focus, heal, configure, refresh and close are all buttons
+-
+   return (
+-    <box flexDirection="column" width="100%" height="100%" backgroundColor="#0d0d0d">
+-      <Show when={configOpen()}>
+-        <ConfigModal machines={() => entries().map((e) => e.machine)} onDone={() => { setConfigOpen(false); refreshRegistry(); void connectEngageSocket() }} />
+-      </Show>
+-      <box height={3} flexDirection="row" backgroundColor="#1a1a1a" paddingLeft={1} paddingRight={1}>
+-        <box flexDirection="column" flexGrow={1}>
+-          <text fg={COLORS.accent}>engage control panel</text>
+-          <text fg={COLORS.dim}>{`${entries().length} node(s) — interact to focus its console`}</text>
+-        </box>
+-        <box
+-          onMouseDown={() => { refreshRegistry(); void connectEngageSocket() }}
+-          border
+-          borderColor={COLORS.dim}
+-          paddingLeft={1}
+-          paddingRight={1}
+-          alignSelf="center"
+-          marginRight={1}
+-        >
+-          <text fg={COLORS.dim}>refresh</text>
+-        </box>
+-        <box
+-          onMouseDown={() => healIfDisturbed(layout().dirty, layout().since)}
+-          border
+-          borderColor={COLORS.accent}
+-          paddingLeft={1}
+-          paddingRight={1}
+-          alignSelf="center"
+-        >
+-          <text fg={COLORS.accent}>heal layout</text>
+-        </box>
+-      </box>
+-      <box flexGrow={1} flexDirection="column" paddingTop={1} paddingBottom={1} paddingLeft={1} paddingRight={1}>
++    <box
++      flexDirection="column"
++      width="100%"
++      height="100%"
++      backgroundColor="transparent"
++      paddingLeft={1}
++      paddingRight={1}
++      paddingTop={1}
++    >
++      <text fg={COLORS.accent} attributes={1}>{`${store.session().title}`}</text>
++      <box
++        border
++        borderColor={COLORS.dim}
++        marginTop={1}
++        marginBottom={1}
++        paddingLeft={1}
++        paddingRight={1}
++        flexDirection="column"
++      >
+         <Show
+-          when={entries().length > 0}
+-          fallback={<text fg={COLORS.dim}>no machines configured — run the engage configure flow</text>}
++          when={store.session().connections.length > 0}
++          fallback={<text fg={COLORS.dim}>{"no engaged connections"}</text>}
+         >
+-          <For each={entries()}>
+-            {(entry, index) => {
+-              const selected = () => selection() === index()
+-              const up = () => liveState().statuses[entry.key]?.reachable
+-              const consoleId = () => consoleWinid(record, entry.key)
+-              return (
+-                <box
+-                  flexDirection="column"
+-                  marginBottom={1}
+-                  paddingLeft={1}
+-                  paddingRight={1}
+-                  border
+-                  borderColor={selected() ? COLORS.accent : COLORS.dim}
+-                  onMouseDown={() => {
+-                    trace(`node button mousedown: ${entry.key}`)
+-                    focusConsole(index())
+-                  }}
+-                >
+-                  <box flexDirection="row" height={1}>
+-                    <text fg={up() ? COLORS.ok : COLORS.down}>{up() ? "●" : "○"}</text>
+-                    <text fg={COLORS.fg} attributes={selected() ? 1 : 0}>{`${entry.machine.address}:${entry.machine.port}`}</text>
+-                    <text fg={COLORS.role}>{` — ${roleText(entry.machine)}`}</text>
+-                  </box>
+-                  <box flexDirection="row" height={1}>
+-                    <text fg={up() ? COLORS.fg : COLORS.down}>{statusText(entry)}</text>
+-                    <text fg={consoleId() ? COLORS.fg : COLORS.warn}>{consoleId() ? " · console live" : " · no console"}</text>
+-                  </box>
+-                </box>
+-              )
+-            }}
++          <For each={store.session().connections}>
++            {(connection, index) => (
++              <ConnectionRow
++                index={index()}
++                model={connection.model}
++                node={connection.node}
++                winid={connection.winid}
++              />
++            )}
+           </For>
+         </Show>
+       </box>
+-      <box height={3} flexDirection="row" paddingLeft={1} paddingRight={1}>
+-        <box
+-          onMouseDown={() => setConfigOpen(true)}
+-          border
+-          borderColor={COLORS.role}
+-          paddingLeft={1}
+-          paddingRight={1}
+-          alignSelf="center"
+-        >
+-          <text fg={COLORS.role}>configure</text>
+-        </box>
+-        <box flexGrow={1} />
+-        <box
+-          onMouseDown={() => runCliVerb("session-close")}
+-          border
+-          borderColor={COLORS.down}
+-          paddingLeft={1}
+-          paddingRight={1}
+-          alignSelf="center"
+-        >
+-          <text fg={COLORS.down}>close session</text>
+-        </box>
++      <box
++        border
++        borderColor={COLORS.accent}
++        alignSelf="flex-start"
++        paddingLeft={1}
++        paddingRight={1}
++        onMouseDown={() => {
++          void reportFocusOrchestrator()
++        }}
++      >
++        <text fg={COLORS.accent}>{"focus orchestrator"}</text>
+       </box>
+     </box>
+   )
+diff --git a/packages/engage-tui/src/panel/main.tsx b/packages/engage-tui/src/panel/main.tsx
+index e4b3d73..3f147a5 100644
+--- a/packages/engage-tui/src/panel/main.tsx
++++ b/packages/engage-tui/src/panel/main.tsx
+@@ -1,265 +1,34 @@
+ /**
+- * The engage control panel — the LINE-BASED app (no alt-screen, no
+- * full-terminal TUI): a few rendered lines live-redrawn in place.
++ * The engage control panel — the OpenTUI TSX entry: the whole display is
++ * <Panel/> (the session title, the engaged-connections box, the
++ * focus-orchestrator button); the whole data channel is the contract
++ * (./contract.ts) — a reactive encapsulated store bridged to the engage
++ * socket. No alt-screen line art, no hardcoded entries, no polling: the
++ * plugin's daemon pushes SessionDisplayState, the panel reports back.
+  *
+- *   ┌─ engage ────────────────────────────────────────┐
+- *   │ title / status text (the one-line header)       │
+- *   │                                                 │
+- *   │  ▸ ws-rarebox   unsloth/Qwen4-35B-A3B-GGUF      │  ← entries: one
+- *   │    ws-rarebox   unsloth/GLM-4.7-Flash-GGUF      │    line per model
+- *   └─────────────────────────────────────────────────┘
+- *
+- * The app renders in a small frame ABOVE the frame the interact
+- * consoles spawn in (the fleet layout contract — src/layout/bst.ts).
+- *
+- * INPUT (mouse + keys, the added interaction):
+- *   Up / Down / Tab  cycle the focused entry within the box
+- *   Enter / click    focus the agent window BELOW this frame (the opencode
+- *                    client — never obscured: the panel's frame is above)
+- *   Space            toggle minimized/visible of the panel client itself
+- *                    (un-minimizing re-frames it into its row via the
+- *                    layout observer)
+- *   q / Esc / ^C / ^D close the panel (and its frame collapses)
++ * The app renders in the FRAME ABOVE the interact consoles' row (the fleet
++ * layout contract — src/layout/bst.ts). Closing is owning the window (the
++ * WM destroy hook drives the teardown); there is no in-app exit key — the
++ * panel has no text mode to escape from.
+  */
+-import { readStoredConfig, type MachineConfig } from "../../../../src/node/machines"
+-import { pollNode, readMachines, connectEngageSocket, type FleetMachine } from "./nodes"
+-import { heal } from "../../../../src/layout/bst"
+-
+-const OUT = (s: string): void => {
+-    process.stdout.write(s)
+-}
+-
+-function sh(args: string[]): { out: string; ok: boolean } {
+-    try {
+-        const p = Bun.spawnSync(args, { stdout: "pipe", stderr: "ignore" })
+-        return { out: p.stdout.toString().trim(), ok: 0 === p.exitCode }
+-    } catch {
+-        return { out: "", ok: false }
+-    }
+-}
+-
+-const SELF_TITLE = "engage-control-panel"
+-
+-function selfWinid(): string | null {
+-    // the client whose terminal pid is ours: scan by the panel title, then
+-    // verify the pid ancestry is the panel's own (the terminal is the pid
+-    // recorded by the spawn wrapper — the app's pid differs by one exec)
+-    for (let i = 1; i <= 30; i++) {
+-        const name = sh(["attr", `tags.${i}.name`])
+-        if (!name.out) break
+-        const dump = sh(["dump", name.out]).out
+-        for (const w of dump.match(/0x[0-9a-f]+/g) ?? []) {
+-            const title = sh(["attr", `clients.${w}.title`]).out
+-            if (title === SELF_TITLE) return w
+-        }
+-    }
+-    return null
+-}
+-
+-// ── the model ────────────────────────────────────────────────────────
+-
+-interface Entry {
+-    node: string
+-    machine: FleetMachine
+-    model: string
+-    focused: boolean
+-    latencyMs: number | null
+-}
+-
+-const state = {
+-    machines: [] as FleetMachine[],
+-    entries: [] as Entry[],
+-    focus: 0,
+-    tag: "",
+-    status: "starting",
+-}
+-
+-function buildEntries(): void {
+-    state.entries = []
+-    for (const machine of state.machines) {
+-        const models = machine.validModels?.length
+-            ? machine.validModels
+-            : machine.preferredModel
+-                ? [machine.preferredModel]
+-                : []
+-        const assigned = state.machines[0] // the poll loop fills statuses; the model IS the entry
+-        for (const model of models) {
+-            state.entries.push({
+-                node: `${machine.address}:${machine.port}`,
+-                machine: assigned && machine.address !== assigned.address ? machine : machine,
+-                model,
+-                focused: false,
+-                latencyMs: null,
+-            })
+-        }
+-    }
+-    if (state.entries.length > 0 && state.focus >= state.entries.length) state.focus = 0
+-    for (let i = 0; i < state.entries.length; i++) state.entries[i].focused = i === state.focus
+-}
+-
+-// ── the renderer (few lines, in place) ──────────────────────────────
+-
+-let lastRender = ""
+-function statusLine(): string {
+-    const planner = state.machines[0]
+-        ? `${state.machines[0].address}:${state.machines[0].port} · ${state.machines[0].preferredModel}`
+-        : "no machines — run the engage configure flow"
+-    return `engage panel — ${state.tag || "no tag"} — planner ${planner} — ${state.status}`
+-}
+-
+-function boxText(): string {
+-    const lines = state.entries.map((e) =>
+-        (e.focused ? " ▸ " : "   ") + `${e.node.split(":")[0]}  ${e.model}`,
+-    )
+-    const width = Math.max(20, ...lines.map((l) => l.length + 4), statusLine().length)
+-    if (lines.length === 0) {
+-        return `┌${"─".repeat(width - 2)}┐\n│${" (empty — no models registered) ".padEnd(width - 2)}│\n└${"─".repeat(width - 2)}┘`
+-    }
+-    const pad = (s: string): string => (s + " ".repeat(width - 2 - s.length)).slice(0, width - 2)
+-    return [
+-        `┌${"─".repeat(width - 2)}┐`,
+-        ...lines.map((l) => `│${pad(l)}│`),
+-        `└${"─".repeat(width - 2)}┘`,
+-    ].join("\n")
+-}
+-
+-function render(): void {
+-    const frame = `┌─ engage ─────────────────────────────────────────────────────┐\n│ ${statusLine().slice(0, 58).padEnd(58)} │\n└──────────────────────────────────────────────────────────────┘`
+-    const text = `${frame}\n\n${boxText()}`
+-    if (text === lastRender) return
+-    lastRender = text
+-    // redraw IN PLACE: home, overprint, clear below — no alt-screen, no
+-    // full clear (the scrollback above the frame keeps its history)
+-    OUT(`\x1b[H\x1b[0K${text}\x1b[0J`)
+-}
+-
+-// ── the actions ──────────────────────────────────────────────────────
+-
+-function cycle(delta: number): void {
+-    if (state.entries.length === 0) return
+-    state.focus = (state.focus + delta + state.entries.length) % state.entries.length
+-    for (let i = 0; i < state.entries.length; i++) state.entries[i].focused = i === state.focus
+-    render()
+-}
+-
+-function focusAgent(): void {
+-    // the agent window: the opencode client below the panel's frame — the
+-    // OC-titled client on this tag (the fleet left frame's main)
+-    const winid = sh(["attr", "clients.focus.winid"]).out
+-    const tag = sh(["attr", `clients.${winid || "focus"}.tag`]).out
+-    const dump = sh(["dump", tag]).out
+-    void dump
+-    // the OC-titled client IS the agent: jumpto (focus + raise, stays in
+-    // its frame — below the panel's, never obscured)
+-    for (let i = 1; i <= 30; i++) {
+-        const tagi = sh(["attr", `tags.${i}.name`])
+-        if (!tagi.out) break
+-        if (tagi.out === state.tag) {
+-            const dumpi = sh(["dump", tagi.out]).out
+-            for (const w of dumpi.match(/0x[0-9a-f]+/g) ?? []) {
+-                const title = sh(["attr", `clients.${w}.title`]).out
+-                if (title.startsWith("OC ")) {
+-                    sh(["jumpto", w])
+-                    return
+-                }
+-            }
+-        }
+-    }
+-    // fallback: any OC-titled window on the tag — else the first main
+-    const oc = sh(["attr", "clients.focus.winid"]).out
+-    void oc
+-}
+-
+-function toggleMinimized(): void {
+-    const self = selfWinid()
+-    if (!self) {
+-        state.status = "no self window — minimize unavailable"
+-        render()
+-        return
+-    }
+-    const current = sh(["attr", `clients.${self}.minimized`]).out
+-    const next = current === "true" ? "false" : "true"
+-    sh(["set_attr", `clients.${self}.minimized`, next])
+-    if (next === "false") {
+-        // the re-frame: the un-minimized client may land anywhere hlwm
+-        // restored it — the layout observer re-composes the contract
+-        heal(state.tag, [])
+-    }
+-    render()
+-}
++import { render } from "@opentui/solid"
++import { attachLive, createPanelStore } from "./contract"
++import { Panel } from "./app"
+ 
+ function closePanel(): void {
+-    OUT("\x1b[?1000;1015;1006l\x1b[?25h") // mouse off, cursor back
+-    // the frame closes with the panel: the shell exits, the terminal dies,
+-    // hlwm auto-collapses the now-empty frame
+-    process.exit(0)
+-}
+-
+-// ── the input (keys + mouse, the added interaction) ─────────────────
+-
+-function onMouse(text: string): void {
+-    // SGR mouse: ESC [ < b ; x ; y M — b&1 = wheel, b=0 left press
+-    const m = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])\u0000?$/.exec(text) ?? /^\x1b\[<(\d+);(\d+);(\d+)([Mm])$/.exec(text)
+-    if (!m) return
+-    const [, rawButton, , rawRow, release] = m
+-    const button = Number(rawButton)
+-    const row = Number(rawRow)
+-    if (release !== "m" || button !== 0) return
+-    // our box: the top frame renders at row 1..3 (frame), row 4 first item
+-    const index = row - 4
+-    if (index < 0 || index >= state.entries.length) return
+-    state.focus = index
+-    for (let i = 0; i < state.entries.length; i++) state.entries[i].focused = i === state.focus
+-    render()
+-    focusAgent()
++  process.exit(0)
+ }
+ 
+-async function main(): Promise<void> {
+-    process.stdout.write("\x1b[?25l\x1b[?1000;1015;1006h") // cursor off, mouse on
+-    process.on("SIGINT", closePanel)
+-    process.on("SIGTERM", closePanel)
+-    process.on("exit", () => OUT("\x1b[?1000;1015;1006l\x1b[?25h"))
+-    if (process.stdin.isTTY) process.stdin.setRawMode(true)
++process.on("SIGINT", closePanel)
++process.on("SIGTERM", closePanel)
++process.on("exit", () => process.stdout.write("\x1b[?25h"))
+ 
+-    const projectName = process.argv[2] ?? ""
+-    state.tag = sh(["attr", "tags.focus.name"]).out || projectName
+-
+-    const connect = (): void => {
+-        state.machines = readMachines()
+-        buildEntries()
+-        render()
+-    }
+-    connect()
+-    void connectEngageSocket()
+-
+-    void (async () => {
+-        for (;;) {
+-            await new Promise((r) => setTimeout(r, 4000))
+-            let latencies: string[] = []
+-            for (const machine of state.machines as FleetMachine[]) {
+-                const status = await pollNode(machine)
+-                latencies.push(`${machine.address}:${machine.port}${status.reachable ? "@" + status.latencyMs + "ms" : " down"}`)
+-            }
+-            state.status = latencies.join(" · ") || "idle"
+-            connect()
+-        }
+-    })()
+-
+-    for await (const chunk of process.stdin) {
+-        const text = chunk.toString()
+-        if (text.includes("\x1b[<")) {
+-            for (const part of text.split("\x1b[")) {
+-                if (part.startsWith("<")) onMouse("\x1b[<" + part)
+-            }
+-            continue
+-        }
+-        const key = text.replace(/\r/g, "")
+-        if (key === "\x1b" || key === "q" || key === "\x03" || key === "\x04") closePanel()
+-        else if (key === "\x1b[A" || key === "\t\x1b") cycle(-1)
+-        else if (key === "\x1b[B" || key === "\t") cycle(1)
+-        else if (key === "\r" || key === "\n") focusAgent()
+-        else if (key === " ") toggleMinimized()
+-    }
+-}
++await render(() => {
++  const store = createPanelStore(process.argv[2] ? { title: process.argv[2] } : undefined)
++  attachLive(store)
++  return <Panel store={store} />
++})
+ 
+-await main()
++// the renderer owns the process lifetime; this park is a belt-and-braces
++// await (an exit here would be a bun compile artifact only)
++await new Promise<void>(() => {})
+diff --git a/packages/engage-tui/src/panel/nodes.ts b/packages/engage-tui/src/panel/nodes.ts
+index a2c5be0..547726e 100644
+--- a/packages/engage-tui/src/panel/nodes.ts
++++ b/packages/engage-tui/src/panel/nodes.ts
+@@ -9,6 +9,7 @@ import { homedir } from "node:os"
+ import { join } from "node:path"
+ import { execFileSync, spawn as nodeSpawn } from "node:child_process"
+ import { resolveToken, readStoredConfig, type MachineConfig } from "../../../../src/node/machines"
++import { coerceSession, type SessionDisplayState } from "../../../../src/ipc/socket"
+ import { clientAlive } from "./hlwm"
+ 
+ const STATE_DIR = () =>
+@@ -164,6 +165,8 @@ export interface EngageLiveState {
+   connected: boolean
+   statuses: Record<string, NodeStatusLive>
+   focusedWinid: string | null
++  /** The session display state (the panel's reactive payload). */
++  session: SessionDisplayState
+ }
+ 
+ const live: EngageLiveState = {
+@@ -173,6 +176,7 @@ const live: EngageLiveState = {
+   connected: false,
+   statuses: {},
+   focusedWinid: null,
++  session: { title: "engage", connections: [] },
+ }
+ 
+ type Listener = (kind?: string) => void
+@@ -214,6 +218,10 @@ function apply(message: Record<string, unknown>): void {
+   if (message.kind === "snapshot" || message.kind === "status") {
+     if (message.statuses) live.statuses = message.statuses as Record<string, NodeStatusLive>
+   }
++  if (message.kind === "snapshot" || message.kind === "session") {
++    const coerced = coerceSession(message.session)
++    if (coerced) live.session = coerced
++  }
+   if (message.kind === "focus") {
+     live.focusedWinid = typeof message.winid === "string" ? message.winid : null
+   }
+diff --git a/packages/engage-tui/tests/panel-real.test.tsx b/packages/engage-tui/tests/panel-real.test.tsx
+index 6aa822b..c41d137 100644
+--- a/packages/engage-tui/tests/panel-real.test.tsx
++++ b/packages/engage-tui/tests/panel-real.test.tsx
+@@ -2,34 +2,49 @@ import { describe, expect, test } from "bun:test"
+ import { testRender } from "@opentui/solid"
+ 
+ /** The REAL control panel component under the mock interaction harness —
+- * a click on the first node button must reach the handler, and 'q' must
+- * reach useKeyboard. */
++ * the display contract: the session title, one line per engaged connection
++ * (from the injected store, NEVER hardcoded), and the focus-orchestrator
++ * button. */
+ import { Panel } from "../src/panel/app"
++import { createPanelStore, type PanelStore } from "../src/panel/contract"
+ 
+-describe("the real panel under mock interaction", () => {
+-  test("mock click reaches a node button", async () => {
+-    const setup = await testRender(() => <Panel />, { width: 80, height: 24 })
++function storeFixture(): PanelStore {
++  const store = createPanelStore()
++  store.apply({
++    kind: "snapshot",
++    session: {
++      title: "backup-feasibility",
++      connections: [
++        { node: "ws-rarebox:8817", winid: "0x1234", pid: 100, model: "unsloth/Qwen4-35B-A3B-GGUF", title: null },
++        { node: "ws-rarebox:8818", winid: null, pid: null, model: "unsloth/GLM-4.7-Flash-GGUF", title: null },
++      ],
++    },
++  })
++  return store
++}
++
++describe("the reactive panel", () => {
++  test("renders the injected session title and the engaged connections", async () => {
++    const setup = await testRender(() => <Panel store={storeFixture()} />, { width: 80, height: 24 })
+     try {
+-      await setup.renderOnce()
+-      // header is 3 rows; the node buttons start after the container's top
+-      // padding (row 4 = border, row 5 = first content row)
+-      await setup.mockMouse.click(10, 5)
+       await setup.renderOnce()
+       const frame = setup.captureCharFrame()
+-      expect(frame.length).toBeGreaterThan(0)
+-      expect(frame).toContain("ws-rarebox")
++      expect(frame).toContain("backup-feasibility")
++      expect(frame).toContain("unsloth/Qwen4-35B-A3B-GGUF")
++      expect(frame).toContain("ws-rarebox:8818")
+     } finally {
+       setup.renderer.destroy()
+     }
+   })
+ 
+-  test("'q' reaches useKeyboard", async () => {
+-    const setup = await testRender(() => <Panel />, { width: 80, height: 24 })
++  test("an empty session renders the fallback line", async () => {
++    const setup = await testRender(() => <Panel store={createPanelStore()} />, { width: 80, height: 24 })
+     try {
+       await setup.renderOnce()
+-      await setup.mockInput.typeText("q")
+-      await setup.renderOnce()
+-      expect(true).toBe(true)
++      const frame = setup.captureCharFrame()
++      expect(frame).toContain("engage")
++      expect(frame).toContain("no engaged connections")
++      expect(frame).toContain("focus orchestrator")
+     } finally {
+       setup.renderer.destroy()
+     }
+diff --git a/src/cli.ts b/src/cli.ts
+index 5670da5..965807f 100644
+--- a/src/cli.ts
++++ b/src/cli.ts
+@@ -38,6 +38,7 @@ function usage(): string {
+ }
+ 
+ async function main(): Promise<number> {
++  const { clientPid, clientTitle, findClientsByTitle } = await import("./registry/placement")
+   const [verb, ...args] = process.argv.slice(2)
+ 
+   // the WM verbs (the panel's buttons) run in the WINDOW MANAGER's
+@@ -223,9 +224,9 @@ async function main(): Promise<number> {
+       const winids = [...new Set(dump.match(/0x[0-9a-f]+/g) ?? [])]
+       const signaled: string[] = []
+       for (const winid of winids) {
+-        if (!clientAlive(winid)) continue
++        if (!(await clientAlive(winid))) continue
+         const title = (execFileSync("herbstclient", ["attr", `clients.${winid}.title`], { encoding: "utf8", timeout: 5000 }).trim() || "")
+-        const terminalPid = clientPid(winid)
++        const terminalPid = await clientPid(winid)
+         const oc = findOpencodeChild(terminalPid)
+         if (oc) {
+           try {
+@@ -237,7 +238,7 @@ async function main(): Promise<number> {
+         } else if (title.startsWith("engage-control-panel") || title.startsWith("opencode-engage-")) {
+           // the panel: its process is the instance (no opencode child)
+           terminateClient(winid)
+-          terminate(clientPid(winid))
++          await terminate(clientPid(winid))
+           signaled.push(`${winid} (panel closed)`)
+         }
+       }
+@@ -286,7 +287,7 @@ async function main(): Promise<number> {
+           }
+         }
+       }
+-      if (!mruWinid) mruWinid = findClientsByTitle("OC |")[0] ?? null
++      if (!mruWinid) mruWinid = (await findClientsByTitle("OC |"))[0] ?? null
+       if (!mruWinid) {
+         console.log("no main opencode window found — cannot reconfigure")
+         return 1
+diff --git a/src/console/mini.ts b/src/console/mini.ts
+index fac1438..52e732f 100644
+--- a/src/console/mini.ts
++++ b/src/console/mini.ts
+@@ -58,7 +58,7 @@ export async function cleanseTag(
+   state: EngageState,
+   storage: JsonStorage,
+ ): Promise<string> {
+-  const dump = hc(["dump", tag]) ?? ""
++  const dump = (await hc(["dump", tag])) ?? ""
+   const winids = [...new Set(dump.match(/0x[0-9a-f]+/g) ?? [])]
+   const actions: string[] = []
+ 
+@@ -68,8 +68,8 @@ export async function cleanseTag(
+   const consoleCandidates = new Map<string, { winid: string; pid: number }[]>()
+ 
+   for (const winid of winids) {
+-    const pid = clientPid(winid)
+-    const title = clientTitle(winid) ?? ""
++    const pid = await clientPid(winid)
++    const title = (await clientTitle(winid)) ?? ""
+     if (title.startsWith("OC |")) {
+       if (!state.fleet.mains[winid]) {
+         // R11: adopt with the REAL session id — the window title is
+@@ -161,7 +161,7 @@ export async function cleanseTag(
+       winid: keep.winid,
+       pid: keep.pid,
+       title: `engage-console ${node}`,
+-      placement: resolvePlacement(keep.winid, null),
++      placement: await resolvePlacement(keep.winid, null),
+     }
+   }
+ 
+@@ -169,15 +169,15 @@ export async function cleanseTag(
+   // empty stub windows for unknown ids — they are not agent sessions) — and
+   // re-resolve adopted/unresolved session ids (R11)
+   for (const winid of Object.keys(state.fleet.mains)) {
+-    const pid = clientPid(winid)
+-    if (!clientAlive(winid) || pid === 0) {
++    const pid = await clientPid(winid)
++    if (!(await clientAlive(winid)) || pid === 0) {
+       delete state.fleet.mains[winid]
+       actions.push(`dropped dead/placeholder main ${winid} (pid ${pid})`)
+       continue
+     }
+     const entry = state.fleet.mains[winid]
+     if (!entry.sessionID || entry.sessionID === "adopted") {
+-      const sessionTitle = (clientTitle(winid) ?? "").replace(/^OC \| /, "")
++      const sessionTitle = ((await clientTitle(winid)) ?? "").replace(/^OC \| /, "")
+       const resolved = resolveSessionID(sessionTitle)
+       if (resolved) {
+         entry.sessionID = resolved
+@@ -225,15 +225,15 @@ export async function dismissConsoleSession(storage: JsonStorage, node: string):
+ }
+ 
+ // ── the console resource's cleanup handler ──────────────────────────────────
+-registerCleanupHandler("fleet-consoles", (descriptor: ResourceDescriptor): CleanupResult => {
++registerCleanupHandler("fleet-consoles", async (descriptor: ResourceDescriptor): Promise<CleanupResult> => {
+   const winid = descriptor.winid ?? ""
+   let closed = false
+-  if (winid && clientAlive(winid)) {
+-    closed = terminateClient(winid)
++  if (winid && (await clientAlive(winid))) {
++    closed = await terminateClient(winid)
+     if (!closed) return { ok: false, detail: `close failed for ${winid}` }
+   }
+   terminate(descriptor.pid)
+-  const verified = !winid || !clientAlive(winid)
++  const verified = !winid || !((await clientAlive(winid)) ?? false)
+   return {
+     ok: verified,
+     detail: verified
+@@ -253,21 +253,21 @@ registerCleanupHandler("fleet-consoles", (descriptor: ResourceDescriptor): Clean
+  *  (its sessionID is captured right after spawn). */
+ export type ConsoleMode = "mini" | "interact"
+ 
+-export function spawnConsole(
++export async function spawnConsole(
+   node: string,
+   address: string,
+   port: number,
+   model: string | null,
+   mainWinid: string | null,
+   opts: { mode?: ConsoleMode; workdir?: string } = {},
+-): AgentWindow | null {
++): Promise<AgentWindow | null> {
+   const mode = opts.mode ?? "mini"
+   const interact = mode === "interact"
+   if (!process.env.DISPLAY) return null
+   // focus discipline: the spawn must NOT steal the editor's focus — a
+   // once-rule keeps the new window unfocused; the layout re-assert (by the
+   // caller) then files it into the fleet-manager's frame as a background tab
+-  hc(["rule", "once", "focus=off"])
++  await hc(["rule", "once", "focus=off"])
+   // the wrapper records the MINI PROCESS's exit status over the named
+   // socket: the terminal client itself may remain after the mini dies —
+   // the socket report is the event (no files, no polling)
+@@ -290,25 +290,21 @@ export function spawnConsole(
+   ]
+   const child = nodeSpawn("herbstclient", args, { detached: true, stdio: "ignore" })
+   void child
+-  try {
+-    execFileSync("sleep", ["1.3"], { timeout: 4000 })
+-  } catch {
+-    /* settle wait */
+-  }
++  await Bun.sleep(1300) // settle wait (the WM registers the client)
+   // capture by TITLE (the spawn sets it): with focus=off the new window is
+   // not the focused one, so clients.focus is useless here
+-  const candidates = findClientsByTitle(`${constTitle} ${node}`)
++  const candidates = await findClientsByTitle(`${constTitle} ${node}`)
+   const winid = candidates[candidates.length - 1] ?? null
+   if (!winid) return null
+   const window: AgentWindow = {
+     winid,
+-    pid: Number(child.pid) || clientPid(winid),
+-    title: clientTitle(winid) ?? `${constTitle} ${node}`,
++    pid: Number(child.pid) || (await clientPid(winid)),
++    title: (await clientTitle(winid)) ?? `${constTitle} ${node}`,
+     kind: mode,
+     model: model ?? undefined,
+     node,
+     spawnedAt: new Date().toISOString(),
+-    placement: resolvePlacement(winid, mainWinid),
++    placement: await resolvePlacement(winid, mainWinid),
+   }
+   return window
+ }
+@@ -355,14 +351,14 @@ export async function topSessionIDs(): Promise<string[]> {
+  * to the panel (index 0 — the visible tab), and global focus returns to the
+  * editor. Nothing is ever closed by this — extras are COLLECTED, not killed.
+  */
+-export function assertFleetLayout(
++export async function assertFleetLayout(
+   tag: string,
+   mains: string[],
+   panel: string | null,
+   consoleWinids: string[],
+   extraWinids: string[] = [],
+-): boolean {
+-  if (!panel || !clientAlive(panel)) return false
++): Promise<boolean> {
++  if (!panel || !(await clientAlive(panel))) return false
+   // our own load must not read as a disturbance
+   suppressLayoutEvents()
+   // THE CONTRACT (src/layout/bst.ts): the panel row on TOP (full width),
+@@ -379,17 +375,22 @@ export function assertFleetLayout(
+   })
+   const ok = applyLayout(tag, spec)
+   // completion contract: global focus lands on the MOST RECENT main window
+-  if (ok && mains[0] && clientAlive(mains[0])) hc(["jumpto", mains[0]])
++  if (ok && mains[0] && (await clientAlive(mains[0]))) await hc(["jumpto", mains[0]])
+   markLayoutClean()
+   return ok
+ }
+ 
+ /** All clients on the tag that are NOT part of the fleet contract (the
+  * editor, the panel, the consoles) — the additional windows to collect. */
+-function extraClientsOnTag(tag: string, keep: Set<string>): string[] {
+-  const dump = hc(["dump", tag]) ?? ""
++async function extraClientsOnTag(tag: string, keep: Set<string>): Promise<string[]> {
++  const dump = (await hc(["dump", tag])) ?? ""
+   const all = dump.match(/0x[0-9a-f]+/g) ?? []
+-  return [...new Set(all)].filter((w) => !keep.has(w) && clientAlive(w))
++  const out: string[] = []
++  for (const w of [...new Set(all)]) {
++    if (keep.has(w)) continue
++    if (await clientAlive(w)) out.push(w)
++  }
++  return out
+ }
+ 
+ /**
+@@ -404,14 +405,17 @@ export async function healLayout(state: EngageState, storage: JsonStorage): Prom
+   if (!tag) return "no workspace open"
+   const panel = readMonitorRegistration()?.winid ?? null
+   const consoles = Object.values(state.fleet.consoles).map((w) => w.winid)
+-  const mains = Object.keys(state.fleet.mains).filter((w) => clientAlive(w))
++  const mains: string[] = []
++  for (const w of Object.keys(state.fleet.mains)) {
++    if (await clientAlive(w)) mains.push(w)
++  }
+   const keep = new Set<string>([...mains, mainWinid ?? "", panel ?? "", ...consoles].filter(Boolean))
+-  const extras = extraClientsOnTag(tag, keep)
++  const extras = await extraClientsOnTag(tag, keep)
+   const mainList = mains.length > 0 ? mains : mainWinid ? [mainWinid] : []
+-  const ok = assertFleetLayout(tag, mainList, panel, consoles, extras)
++  const ok = await assertFleetLayout(tag, mainList, panel, consoles, extras)
+   if (!ok) return `heal failed: could not assert the fleet layout on "${tag}"`
+   for (const win of Object.values(state.fleet.consoles)) {
+-    win.placement = resolvePlacement(win.winid, mainWinid)
++    win.placement = await resolvePlacement(win.winid, mainWinid)
+   }
+   void reportToDaemon({ kind: "refresh" })
+   emitEvent("operator", "note", "system", `workspace healed: ${extras.length} additional window(s) collected into the panel frame`)
+@@ -426,7 +430,7 @@ export async function healLayout(state: EngageState, storage: JsonStorage): Prom
+ /** The panel's winid: the registration record written at panel spawn. */
+ export function panelWinid(): string | null {
+   const record = readMonitorRegistration()
+-  return record?.winid && clientAlive(record.winid) ? record.winid : null
++  return record?.winid && (await clientAlive(record.winid)) ? record.winid : null
+ }
+ 
+ /** Ensures every configured node has a live console window; spawns the
+@@ -461,13 +465,13 @@ export async function ensureFleetConsoles(
+   for (const machine of machines) {
+     const node = `${machine.address}:${machine.port}`
+     const existing = state.fleet.consoles[node]
+-    if (existing && clientAlive(existing.winid)) {
++    if (existing && (await clientAlive(existing.winid))) {
+       // refresh placement each pass; the layout contract re-asserts below
+-      existing.placement = resolvePlacement(existing.winid, mainWinid)
++      existing.placement = await resolvePlacement(existing.winid, mainWinid)
+       results.push({ node, spawned: false, window: existing, detail: "console already live" })
+       continue
+     }
+-    const window = spawnConsole(
++    const window = await spawnConsole(
+       node,
+       machine.address,
+       machine.port,
+@@ -499,7 +503,7 @@ export async function ensureFleetConsoles(
+     // the console joins the fleet-manager's frame immediately — before the
+     // next spawn, so the mid-sequence screen never shows a displaced editor
+     assertFleetLayout(tag, mainsList(state), panel, consoleWinids())
+-    window.placement = resolvePlacement(window.winid, mainWinid)
++    window.placement = await resolvePlacement(window.winid, mainWinid)
+     log(state, `console spawned for ${node}: ${window.winid} (tab in the fleet-manager frame, ${window.placement.relativeToMain} of main)`)
+     emitEvent("operator", "note", "system", `fleet console ${node}: ${window.winid} spawned as a fleet tab`)
+     results.push({ node, spawned: true, window, detail: `spawned ${window.winid} as a tab in the fleet frame (${window.placement.relativeToMain} of main)` })
+@@ -507,7 +511,7 @@ export async function ensureFleetConsoles(
+   // final layout contract: panel visible in its frame, editor focused
+   assertFleetLayout(tag, mainsList(state), panel, consoleWinids())
+   for (const win of Object.values(state.fleet.consoles)) {
+-    win.placement = resolvePlacement(win.winid, mainWinid)
++    win.placement = await resolvePlacement(win.winid, mainWinid)
+   }
+   // console deaths are dispatched by the engage daemon (WM hooks + the
+   // console-exit socket reports — no file watchers, no polling)
+@@ -532,8 +536,8 @@ export function mainsList(state: EngageState): string[] {
+   return ranked.length > 0 ? ranked : fallback ? [fallback] : []
+ }
+ 
+-function mainTag(): string {
+-  return hc(["attr", "tags.focus.name"]) ?? "engage"
++async function mainTag(): Promise<string> {
++  return await hc(["attr", "tags.focus.name"]) ?? "engage"
+ }
+ 
+ // ── layout disturbance tracking (relegated to the WM event listener) ────────
+diff --git a/src/editor/client.ts b/src/editor/client.ts
+index d01e0c1..327dba6 100644
+--- a/src/editor/client.ts
++++ b/src/editor/client.ts
+@@ -26,11 +26,11 @@ export interface SessionIdentity {
+ 
+ /** The running session's chat window: the notification machinery's capture
+  * (the plugin writes it) + the hlwm client title. */
+-export function sessionIdentity(): SessionIdentity | null {
++export async function sessionIdentity(): Promise<SessionIdentity | null> {
+   try {
+     const winid = readFileSync("/tmp/opencode/notifications/chat-winid", "utf8").trim()
+     if (!winid) return null
+-    const title = hc(["attr", `clients.${winid}.title`])
++    const title = await hc(["attr", `clients.${winid}.title`])
+     if (!title) return null
+     return { winid, title }
+   } catch {
+@@ -44,10 +44,10 @@ export function sessionIdentity(): SessionIdentity | null {
+  *  window ids are cross-session state and must never be trusted over the
+  *  focus at the boundary. Null when focus is not an opencode window
+  *  (headless/degraded — callers fall back). */
+-export function focusedOpencodeClient(): string | null {
+-  const focused = focusedWinid()
++export async function focusedOpencodeClient(): Promise<string | null> {
++  const focused = await focusedWinid()
+   if (!focused) return null
+-  const title = hc([`attr`, `clients.${focused}.title`]) ?? ""
++  const title = (await hc([`attr`, `clients.${focused}.title`])) ?? ""
+   return /^OC /.test(title) ? focused : null
+ }
+ 
+@@ -56,10 +56,10 @@ export function focusedOpencodeClient(): string | null {
+  * match the running session's chat window, a different session is on screen —
+  * announce that politely before the setup moves windows around.
+  */
+-export function checkSessionFocus(): string {
+-  const identity = sessionIdentity()
+-  const focused = hc(["attr", "clients.focus.winid"])
+-  const focusedTitle = focused ? hc(["attr", `clients.${focused}.title`]) : null
++export async function checkSessionFocus(): Promise<string> {
++  const identity = await sessionIdentity()
++  const focused = await hc(["attr", "clients.focus.winid"])
++  const focusedTitle = focused ? (await hc(["attr", `clients.${focused}.title`])) ?? null : null
+   if (!identity || !focusedTitle || !/^OC /.test(focusedTitle)) {
+     return "no opencode window focused; proceeding"
+   }
+@@ -78,13 +78,13 @@ export function checkSessionFocus(): string {
+  * (authoritative), then the global capture (last-typed-in session), then the
+  * first "OC |" title — a heuristic, not an identity.
+  * Scans every tag — the chat may live on a hidden one. */
+-export function findOpencodeClient(preferred?: string | null): string | null {
++export async function findOpencodeClient(preferred?: string | null): Promise<string | null> {
+   const winids = new Set<string>()
+-  for (const name of listTagNames()) {
+-    const dump = hc(["dump", name]) ?? ""
++  for (const name of await listTagNames()) {
++    const dump = (await hc(["dump", name])) ?? ""
+     for (const match of dump.match(/0x[0-9a-f]+/g) ?? []) winids.add(match)
+   }
+-  const viewedDump = hc(["dump"]) ?? ""
++  const viewedDump = (await hc(["dump"])) ?? ""
+   for (const match of viewedDump.match(/0x[0-9a-f]+/g) ?? []) winids.add(match)
+   let capture: string | null = null
+   try {
+@@ -94,7 +94,7 @@ export function findOpencodeClient(preferred?: string | null): string | null {
+   }
+   const ocClients: string[] = []
+   for (const winid of winids) {
+-    const title = hc(["attr", `clients.${winid}.title`])
++    const title = await hc(["attr", `clients.${winid}.title`])
+     if (title && /^OC /.test(title)) ocClients.push(winid)
+   }
+   if (preferred && ocClients.includes(preferred)) return preferred
+@@ -103,16 +103,16 @@ export function findOpencodeClient(preferred?: string | null): string | null {
+ }
+ 
+ /** OC-titled clients other than the running session's chat window. */
+-export function otherOpencodeClients(except: string | null): string[] {
++export async function otherOpencodeClients(except: string | null): Promise<string[]> {
+   const winids = new Set<string>()
+-  for (const name of listTagNames()) {
+-    const dump = hc(["dump", name]) ?? ""
++  for (const name of await listTagNames()) {
++    const dump = (await hc(["dump", name])) ?? ""
+     for (const match of dump.match(/0x[0-9a-f]+/g) ?? []) winids.add(match)
+   }
+   const out: string[] = []
+   for (const winid of winids) {
+     if (winid === except) continue
+-    const title = hc(["attr", `clients.${winid}.title`])
++    const title = await hc(["attr", `clients.${winid}.title`])
+     if (title && /^OC /.test(title)) out.push(winid)
+   }
+   return out
+@@ -120,10 +120,10 @@ export function otherOpencodeClients(except: string | null): string[] {
+ 
+ /** Enumerates tag names (this hlwm build exposes tags as indexed attrs).
+  * Shared with the workspace module — defined here, imported there. */
+-export function listTagNames(): string[] {
++export async function listTagNames(): Promise<string[]> {
+   const out: string[] = []
+   for (let i = 1; i <= 30; i++) {
+-    const name = hc(["attr", `tags.${i}.name`])
++    const name = await hc(["attr", `tags.${i}.name`])
+     if (!name) break
+     out.push(name)
+   }
+@@ -132,24 +132,24 @@ export function listTagNames(): string[] {
+ 
+ /** Focus the engage session's opencode chat window (the client on the
+  * project tag that is not the companion; falls back to the session capture). */
+-export function focusSessionChat(): string {
++export async function focusSessionChat(): Promise<string> {
+   const { monitorRecord } = require("../panel/window") as typeof import("../panel/window")
+   const record = monitorRecord()
+   if (record?.winid) {
+-    const tag = hc(["attr", `clients.${record.winid}.tag`])
++    const tag = await hc(["attr", `clients.${record.winid}.tag`])
+     if (tag) {
+-      const dump = hc(["dump", tag]) ?? ""
++      const dump = (await hc(["dump", tag])) ?? ""
+       for (const winid of dump.match(/0x[0-9a-f]+/g) ?? []) {
+         if (winid === record.winid) continue
+-        if (hc(["attr", `clients.${winid}.winid`]) === winid) {
+-          if (hc(["jumpto", winid]) !== null) return `session chat ${winid} focused`
++        if ((await hc(["attr", `clients.${winid}.winid`])) === winid) {
++          if ((await hc(["jumpto", winid])) !== null) return `session chat ${winid} focused`
+         }
+       }
+     }
+   }
+   try {
+     const chatWin = readFileSync("/tmp/opencode/notifications/chat-winid", "utf8").trim()
+-    if (chatWin && hc(["jumpto", chatWin]) !== null) return `session chat ${chatWin} focused (capture fallback)`
++    if (chatWin && (await hc(["jumpto", chatWin])) !== null) return `session chat ${chatWin} focused (capture fallback)`
+   } catch {
+     /* no capture */
+   }
+diff --git a/src/editor/orchestrator.ts b/src/editor/orchestrator.ts
+index 46d39b0..b8c1669 100644
+--- a/src/editor/orchestrator.ts
++++ b/src/editor/orchestrator.ts
+@@ -61,13 +61,13 @@ export function sessionTitleFromApi(sessionID?: string): string {
+ export interface AcquisitionReads {
+   sessionTitle(sessionID?: string): string
+   focused(): Promise<HlwmClient | null>
+-  viewedTag(): string | null
++  viewedTag(): Promise<string | null>
+ }
+ 
+ const liveReads: AcquisitionReads = {
+   sessionTitle: (sessionID) => sessionTitleFromApi(sessionID),
+   focused: () => focusedClient(),
+-  viewedTag: () => hc(["attr", "tags.focus.name"]),
++  viewedTag: async () => hc(["attr", "tags.focus.name"]),
+ }
+ 
+ /** The acquisition verdict. `sessionID` is the tool boundary's
+@@ -91,7 +91,7 @@ export async function acquireOrchestrator(
+   }
+   const focused = await reads.focused()
+   if (!focused) {
+-    const view = reads.viewedTag() ?? "?"
++    const view = (await reads.viewedTag()) ?? "?"
+     return {
+       verified: false,
+       client: null,
+@@ -109,7 +109,7 @@ export async function acquireOrchestrator(
+       reason: "the focused client IS this session's window",
+     }
+   }
+-  const view = reads.viewedTag() ?? "?"
++  const view = (await reads.viewedTag()) ?? "?"
+   return {
+     verified: false,
+     client: focused,
+diff --git a/src/index.ts b/src/index.ts
+index 7c13847..927683f 100644
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -13,6 +13,7 @@ import { tagExists } from "./registry/placement"
+ import { reportToDaemon } from "./ipc/socket"
+ import { focusSessionChat } from "./editor/client"
+ import { focusCompanion } from "./panel/window"
++import { raiseAsTab } from "./panel/tabs"
+ import { probeNode } from "./node/probe"
+ import {
+   readStoredConfig,
+@@ -670,7 +671,7 @@ export default Plugin.define({
+           // spawn IS the new session (the cli's project scope — a foreign
+           // workdir resolves no sid; the record notes that)
+           const before = shape === "interact" ? new Set(await topSessionIDs()) : null
+-          const window = spawnConsole(
++          const window = await spawnConsole(
+             String(node),
+             machine.address,
+             machine.port,
+@@ -686,7 +687,7 @@ export default Plugin.define({
+               await new Promise((r) => setTimeout(r, 500))
+               const fresh = (await topSessionIDs()).find((id) => !before.has(id))
+               if (fresh) {
+-                window.sessionID = fresh
++                (window as AgentWindow).sessionID = fresh
+                 break
+               }
+             }
+@@ -817,7 +818,7 @@ export default Plugin.define({
+           // spawn NOW when a workspace is open (the confirmation contract)
+           const state = await getState()
+           let spawnDetail = ""
+-          if (config && state.project?.tag && tagExists(state.project.tag)) {
++          if (config && state.project?.tag && await tagExists(state.project.tag)) {
+             await pruneConsoles(state, storage)
+             const consoles = await ensureFleetConsoles(config, state, storage)
+             spawnDetail = consoles.length
+@@ -870,7 +871,7 @@ export default Plugin.define({
+           // ── join mode: an existing project workspace — unless the caller
+           // wants a PARALLEL one (fresh=true skips the join; the previous
+           // project's tag stays live and registry-owned) ─────────────────
+-          if (!fresh && state.project?.tag && tagExists(state.project.tag)) {
++          if (!fresh && state.project?.tag && (await tagExists(state.project.tag))) {
+             return ok(await withWorkspaceLock(
+               storage,
+               async () => joinWorkspace(state, storage, config, String(context.sessionID), name ? String(name) : undefined),
+@@ -946,6 +947,24 @@ export default Plugin.define({
+           return ok(result.detail)
+         },
+       })
++      editor.add({
++        name: "fleet_tab",
++        description: "Raise a window as the ACTIVE tab of its own frame and hand focus straight back to this orchestrator (the watch-a-workload idiom: spawned TUIs sit as background tabs in the panel frame — focusing one raises it without stealing typing focus). Pass winid, or nothing to tab the most recently spawned fleet console.",
++        input: schema({
++          winid: { type: "string" },
++        }, []),
++        options: { namespace: "engage", codemode: true },
++        execute: async ({ winid }) => {
++          const state = await getState()
++          const target = winid
++            ? String(winid)
++            : Object.values(state.fleet.consoles).at(-1)?.winid
++          if (!target) return ok("no window to raise — pass winid")
++          const back = await focusedOpencodeClient() ?? state.sessionAgentWinid ?? null
++          const handBack = back === target ? null : back
++          return ok(await raiseAsTab(target, handBack))
++        },
++      })
+       editor.add({
+         name: "show",
+         description: "Show the full task record by id (operations, preview diffs, questions, balance metadata)",
+diff --git a/src/ipc/socket.ts b/src/ipc/socket.ts
+index af6efae..2b4fc23 100644
+--- a/src/ipc/socket.ts
++++ b/src/ipc/socket.ts
+@@ -5,10 +5,11 @@
+  * `$OPENCODE_ENGAGE_STATE_DIR/ipc/engage.sock`:
+  *
+  *   daemon → client (newline-delimited JSON):
+- *     snapshot  { consoles, mains, layout }        on connect
+- *     consoles  { consoles }                        on change
+- *     mains     { mains }                           on change
+- *     layout    { dirty, since }                    on change
++ *     snapshot  { consoles, mains, layout, session }   on connect
++ *     consoles  { consoles }                            on change
++ *     mains     { mains }                               on change
++ *     layout    { dirty, since }                        on change
++ *     session   { session }                             on change
+  *
+  *   client → daemon (one report per connection):
+  *     console-exit { node, status }   a console's mini process exited while
+@@ -16,6 +17,8 @@
+  *     layout-busy                    the plugin's composed loads begin
+  *     layout-clean                   the plugin's loads are done + verified
+  *     config-changed                 the machine config store changed
++ *     focus-orchestrator             the panel's button: focus the main
++ *                                    agent window (the orchestrator)
+  *
+  * The SQLite store stays the PERSISTENT record; the socket is the ONLY
+  * dynamic channel. */
+@@ -24,10 +27,37 @@ import { join } from "node:path"
+ import { rmSync, mkdirSync } from "node:fs"
+ import { logger } from "../infra/log"
+ 
++/** One engaged connection: a node whose console joins THIS session — the
++ * panel renders one line per entry (the MODEL is the registered identity). */
++export interface SessionConnection {
++  /** The fleet node key: `address:port`. */
++  node: string
++  /** The console's terminal client (null while unplaced). */
++  winid: string | null
++  /** The console's terminal pid (null when unknown). */
++  pid: number | null
++  /** The registered model reference (`provider/model`), null when unbound. */
++  model: string | null
++  /** The console window's title, null when absent. */
++  title: string | null
++}
++
++/** The session display state: the plugin's ONLY contract with the panel —
++ * a title and the currently engaged connections. Both sides type-check the
++ * same interface; the wire carries exactly this (JSON). */
++export interface SessionDisplayState {
++  /** The session title (the project name; falls back to the tag). */
++  title: string
++  /** The currently engaged connections, one per registered console. */
++  connections: SessionConnection[]
++}
++
+ export interface EngageSnapshot {
+   consoles: Record<string, unknown>
+   mains: Record<string, unknown>
+   layout: { dirty: boolean; since: string }
++  /** The session display state — the panel's reactive payload. */
++  session: SessionDisplayState
+ }
+ 
+ export type EngageReport =
+@@ -36,6 +66,26 @@ export type EngageReport =
+   | { kind: "layout-clean" }
+   | { kind: "config-changed" }
+   | { kind: "refresh" }
++  | { kind: "focus-orchestrator" }
++
++/** Validate-before-trust: the wire is untyped JSON — every panel push goes
++ * through this coercion, an invalid field degrades to null (never a crash). */
++export function coerceSession(raw: unknown): SessionDisplayState | null {
++  if (!raw || typeof raw !== "object") return null
++  const s = raw as { title?: unknown; connections?: unknown }
++  if (typeof s.title !== "string" || !Array.isArray(s.connections)) return null
++  const connections: SessionConnection[] = s.connections.map((entry) => {
++    const c = (entry ?? {}) as Partial<SessionConnection>
++    return {
++      node: typeof c.node === "string" ? c.node : "",
++      winid: typeof c.winid === "string" ? c.winid : null,
++      pid: typeof c.pid === "number" ? c.pid : null,
++      model: typeof c.model === "string" ? c.model : null,
++      title: typeof c.title === "string" ? c.title : null,
++    }
++  })
++  return { title: s.title, connections }
++}
+ 
+ export const SOCKET_DIR = () =>
+   join(process.env.OPENCODE_ENGAGE_STATE_DIR ?? `${homedir()}/.local/state/opencode-engage`, "ipc")
+diff --git a/src/layout/bst.ts b/src/layout/bst.ts
+index bfc3de3..5b45ce0 100644
+--- a/src/layout/bst.ts
++++ b/src/layout/bst.ts
+@@ -47,13 +47,13 @@ export interface TagRoles {
+ 
+ /** classify the tag's live windows by role (title-based; the interact
+  *  and console titles are fleet-owned, the OC main is the agent). */
+-export function rolesOf(tag: string, knownMains: Iterable<string> = []): TagRoles {
++export async function rolesOf(tag: string, knownMains: Iterable<string> = []): Promise<TagRoles> {
+   const roles: TagRoles = { tag, mains: [], panel: null, consoles: [], interact: [], extra: [] }
+-  const dump = hc(["dump", tag]) ?? ""
++  const dump = (await hc(["dump", tag])) ?? ""
+   const all = [...new Set(dump.match(/0x[0-9a-f]+/g) ?? [])].filter((w) => clientAlive(w))
+   const known = new Set(knownMains)
+   for (const w of all) {
+-    const title = clientTitle(w) ?? ""
++    const title = (await clientTitle(w)) ?? ""
+     if (title === PANEL_TITLE) roles.panel = w
+     else if (title.startsWith(INTERACT_PREFIX)) roles.interact.push(w)
+     else if (title.startsWith(CONSOLE_PREFIX)) roles.consoles.push(w)
+diff --git a/src/panel/watchdog.ts b/src/panel/watchdog.ts
+index 3fd13f6..22e6d7b 100644
+--- a/src/panel/watchdog.ts
++++ b/src/panel/watchdog.ts
+@@ -27,14 +27,14 @@ import { join } from "node:path"
+ import "../console/mini" // side-effect: registers the console cleanup handler
+ import { registerCleanupHandler, type CleanupResult, type ResourceDescriptor } from "../registry/resources"
+ import { listResources, saveResources, cascadeDeadOwners, patchResource } from "../registry/store"
+-import { pidAlive, terminate, clientAlive, clientTitle } from "../registry/placement"
++import { pidAlive, terminate, clientAlive, clientTitle, focusClient } from "../registry/placement"
+ import { emitEvent } from "../infra/events"
+ import { openReconDb, jsonStorage } from "../infra/recondb"
+ import { logger, logStderrFd } from "../infra/log"
+ import { dismissConsoleSession } from "../console/mini"
+ import { probeNode } from "../node/probe"
+ import { readStoredConfig, resolveToken } from "../node/machines"
+-import { startEngageSocket, type SocketServerHandle, type EngageReport } from "../ipc/socket"
++import { startEngageSocket, type SocketServerHandle, type EngageReport, type SessionDisplayState, type SessionConnection } from "../ipc/socket"
+ import type { JsonStorage } from "../infra/state"
+ 
+ const STATE_DIR = () =>
+@@ -103,7 +103,7 @@ export async function ensureWmListener(storage: JsonStorage): Promise<string> {
+ 
+ const layout = { dirty: true, since: new Date().toISOString(), busyUntil: 0 }
+ 
+-async function currentSnapshot(): Promise<{ consoles: Record<string, unknown>; mains: Record<string, unknown> }> {
++async function currentSnapshot(): Promise<{ consoles: Record<string, unknown>; mains: Record<string, unknown>; session: SessionDisplayState }> {
+   const storage = registryStorage()
+   const { loadState, saveState } = await import("../infra/state")
+   const state = await loadState(storage)
+@@ -113,7 +113,7 @@ async function currentSnapshot(): Promise<{ consoles: Record<string, unknown>; m
+   const consoles: Record<string, unknown> = {}
+   let pruned = false
+   for (const [node, win] of Object.entries(state.fleet.consoles)) {
+-    if (clientAlive(win.winid)) {
++    if (await clientAlive(win.winid)) {
+       consoles[node] = { winid: win.winid, pid: win.pid, model: win.model ?? null, title: win.title }
+     } else {
+       delete state.fleet.consoles[node]
+@@ -124,7 +124,7 @@ async function currentSnapshot(): Promise<{ consoles: Record<string, unknown>; m
+   }
+   const mains: Record<string, unknown> = {}
+   for (const [winid, entry] of Object.entries(state.fleet.mains)) {
+-    if (clientAlive(winid)) {
++    if (await clientAlive(winid)) {
+       mains[winid] = { sessionID: entry.sessionID, lastFocusedAt: entry.lastFocusedAt }
+     } else {
+       delete state.fleet.mains[winid]
+@@ -133,7 +133,21 @@ async function currentSnapshot(): Promise<{ consoles: Record<string, unknown>; m
+     }
+   }
+   if (pruned) await saveState(storage, state)
+-  return { consoles, mains }
++  const connections: SessionConnection[] = Object.entries(state.fleet.consoles).map(([node, win]) => ({
++    node,
++    winid: win.winid,
++    pid: win.pid ?? null,
++    model: win.model ?? null,
++    title: win.title ?? null,
++  }))
++  return {
++    consoles,
++    mains,
++    session: {
++      title: state.project?.name ?? state.project?.tag ?? "engage",
++      connections,
++    },
++  }
+ }
+ 
+ async function onWindowDestroyed(winid: string): Promise<void> {
+@@ -180,7 +194,7 @@ async function onWindowDestroyed(winid: string): Promise<void> {
+     const { loadState, saveState } = await import("../infra/state")
+     const state = await loadState(storage)
+     const node = Object.keys(state.fleet.consoles).find((n) => state.fleet.consoles[n].winid === winid)
+-      ?? clientTitle(winid)?.replace("engage-console ", "")
++      ?? (await clientTitle(winid))?.replace("engage-console ", "")
+       ?? ""
+     if (node) {
+       // the node LEAVES THE SESSION (console + assignment dropped); the
+@@ -248,6 +262,26 @@ async function dispatchReport(report: EngageReport): Promise<void> {
+       layout.since = new Date().toISOString()
+       layout.busyUntil = 0
+       return
++    case "focus-orchestrator": {
++      // the panel's button: focus the MOST RECENTLY USED main agent window
++      // (the orchestrator); the daemon is the authority on the fleet view
++      const { loadState } = await import("../infra/state")
++      const state = await loadState(storage)
++      const ranked = (await Promise.all(
++        Object.entries(state.fleet.mains).map(async ([winid, entry]) => ({
++          winid,
++          lastFocusedAt: (await clientAlive(winid)) ? (entry.lastFocusedAt ?? "") : "",
++        })),
++      ))
++        .filter((entry) => entry.lastFocusedAt !== "")
++        .sort((a, b) => b.lastFocusedAt.localeCompare(a.lastFocusedAt))
++        .map((entry) => entry.winid)
++      const winid = ranked[0] ?? state.sessionAgentWinid ?? state.project?.winid ?? null
++      if (typeof winid === "string" && winid && (await clientAlive(winid))) {
++        focusClient(winid)
++      }
++      return
++    }
+     case "refresh":
+     case "config-changed":
+       // the plugin changed the STORE — re-read and broadcast
+@@ -303,8 +337,8 @@ async function listen(): Promise<void> {
+   if (!child.stdout) return
+ 
+   const snapshot = async () => {
+-    const { consoles, mains } = await currentSnapshot()
+-    return { consoles, mains, layout: { dirty: layout.dirty, since: layout.since } }
++    const { consoles, mains, session } = await currentSnapshot()
++    return { consoles, mains, layout: { dirty: layout.dirty, since: layout.since }, session }
+   }
+   const broadcastSnapshot = async (): Promise<void> => {
+     if (!server) return
+diff --git a/src/panel/window.ts b/src/panel/window.ts
+index d3483ab..8523160 100644
+--- a/src/panel/window.ts
++++ b/src/panel/window.ts
+@@ -94,9 +94,9 @@ export async function ensureMonitor(projectArg?: string): Promise<MonitorResult>
+ 
+   if (existsMonitorRegistration()) {
+     const { pid, winid } = monitorRecord()!
+-    const clientExists = winid && hc(["attr", `clients.${winid}.winid`]) === winid
++    const clientExists = winid && (await hc(["attr", `clients.${winid}.winid`])) === winid
+     if (pidAlive(pid ?? 0) && clientExists) {
+-      const detail = focusAndTile(winid)
++      const detail = await focusAndTile(winid)
+       emitEvent("operator", "note", "system", `monitor ${winid}: ${detail}`)
+       return { spawned: false, winid, detail }
+     }
+@@ -117,11 +117,11 @@ export async function ensureMonitor(projectArg?: string): Promise<MonitorResult>
+   )
+   void child
+   await new Promise((resolve) => setTimeout(resolve, 1300))
+-  const winid = hc(["attr", "clients.focus.winid"])
++  const winid = await hc(["attr", "clients.focus.winid"])
+   if (!winid) {
+     return { spawned: true, detail: "spawned, but no focused window detected (WM absent?)" }
+   }
+-  const spawnedPid = Number(hc(["attr", `clients.${winid}.pid`]) ?? child.pid) || child.pid
++  const spawnedPid = Number((await hc(["attr", `clients.${winid}.pid`])) ?? child.pid) || child.pid
+   try {
+     writeMonitorRecord({ pid: spawnedPid, winid, ts: new Date().toISOString() })
+   } catch {
+@@ -131,8 +131,8 @@ export async function ensureMonitor(projectArg?: string): Promise<MonitorResult>
+   // helper — the panel row on TOP (full width), beneath it the main agent
+   // (left 1/3) and every other live window (consoles, collected extras)
+   // tabbed right (2/3). No hand-built load strings, no frame-focus races.
+-  const tag = hc(["attr", `clients.${winid}.tag`]) ?? ""
+-  if (tag) heal(tag)
++  const tag = (await hc(["attr", `clients.${winid}.tag`])) ?? ""
++  if (tag) await heal(tag)
+   emitEvent("operator", "note", "system", `monitor spawned ${winid}: placed by load (others left, observer right)`)
+   // EVERY spawn registers itself in the durable registry — single source, so
+   // the tool, the driver, and begin all leave a live handle behind
+@@ -190,29 +190,29 @@ function pidAlive(pid: number): boolean {
+  * holds focus, so hlwm inserts it into the focused frame (tiled, side by
+  * side with the opencode client). Verified via the floating attribute.
+  */
+-function focusAndTile(winid: string): string {
+-  hc(["bring", winid]) // focus + raise, floating layer
++async function focusAndTile(winid: string): Promise<string> {
++  await hc(["bring", winid]) // focus + raise, floating layer
+   // after a frame removal the insertion point must be re-focused: move frame
+   // focus to an empty frame (if any) so the client tiles into the right slot
+-  focusEmptyFrame()
++  await focusEmptyFrame()
+   let detail = "focused (floating)"
+-  hc(["attr", `clients.${winid}.floating`, "false"])
+-  const floating = hc(["attr", `clients.${winid}.floating`])
++  await hc(["attr", `clients.${winid}.floating`, "false"])
++  const floating = await hc(["attr", `clients.${winid}.floating`])
+   if (floating !== "false") {
+-    hc(["jumpto", winid])
+-    hc(["attr", `clients.${winid}.floating`, "false"])
+-    const after = hc(["attr", `clients.${winid}.floating`])
++    await hc(["jumpto", winid])
++    await hc(["attr", `clients.${winid}.floating`, "false"])
++    const after = await hc(["attr", `clients.${winid}.floating`])
+     if (after !== "false") {
+       return `focused, still floating (${after ?? "unknown"})`
+     }
+   }
+   // The window joined the focused frame; enforce the side-by-side algorithm
+   // on that frame (default layouts are grid/max, which hide the pane).
+-  const leaf = leafFramePath()
++  const leaf = await leafFramePath()
+   if (leaf) {
+-    const algo = hc(["attr", `tags.focus.tiling.${leaf}.algorithm`])
++    const algo = await hc(["attr", `tags.focus.tiling.${leaf}.algorithm`])
+     if (algo && algo !== "horizontal") {
+-      hc(["attr", `tags.focus.tiling.${leaf}.algorithm`, "horizontal"])
++      await hc(["attr", `tags.focus.tiling.${leaf}.algorithm`, "horizontal"])
+       return "focused and tiled side by side (horizontal)"
+     }
+   }
+@@ -220,12 +220,12 @@ function focusAndTile(winid: string): string {
+ }
+ 
+ /** Walks the tiling tree along selections down to the focused clients frame. */
+-export function leafFramePath(): string | null {
++export async function leafFramePath(): Promise<string | null> {
+   let path = "root"
+   for (let depth = 0; depth < 8; depth++) {
+-    const splitType = hc(["attr", `tags.focus.tiling.${path}.split_type`])
++    const splitType = await hc(["attr", `tags.focus.tiling.${path}.split_type`])
+     if (!splitType) return path
+-    const selection = hc(["attr", `tags.focus.tiling.${path}.selection`])
++    const selection = await hc(["attr", `tags.focus.tiling.${path}.selection`])
+     if (!selection) return path
+     path += `.${selection}`
+   }
+@@ -233,32 +233,32 @@ export function leafFramePath(): string | null {
+ }
+ 
+ /** Focus the project's companion terminal (the panel window). */
+-export function focusCompanion(): string {
++export async function focusCompanion(): Promise<string> {
+   const record = monitorRecord()
+   if (!record?.winid) return "no companion registered"
+-  if (hc(["jumpto", record.winid]) !== null) return `companion ${record.winid} focused`
++  if ((await hc(["jumpto", record.winid])) !== null) return `companion ${record.winid} focused`
+   return "companion focus failed"
+ }
+ 
+ // ── the panel's cleanup handler ─────────────────────────────────────────────
+-registerCleanupHandler("fleet-monitor", (descriptor: ResourceDescriptor): CleanupResult => {
++registerCleanupHandler("fleet-monitor", async (descriptor: ResourceDescriptor): Promise<CleanupResult> => {
+   const winid = descriptor.winid ?? ""
+-  if (winid && clientAlive(winid)) {
+-    const closed = terminateClient(winid)
++  if (winid && (await clientAlive(winid))) {
++    const closed = await terminateClient(winid)
+     terminate(descriptor.pid)
+-    return { ok: !clientAlive(winid), detail: closed ? `monitor ${winid} closed` : `close failed for ${winid}` }
++    return { ok: !(await clientAlive(winid)), detail: closed ? `monitor ${winid} closed` : `close failed for ${winid}` }
+   }
+   // discovery fallback: the panel's alacritty title mirrors its identity
+   const discovered = [
+-    ...findClientsByTitle("engage-fleet-panel"),
+-    ...findClientsByTitle("opencode-engage-fleet"),
+-    ...findClientsByTitle("opencode-engage-tui"),
++    ...(await findClientsByTitle("engage-fleet-panel")),
++    ...(await findClientsByTitle("opencode-engage-fleet")),
++    ...(await findClientsByTitle("opencode-engage-tui")),
+   ]
+   for (const candidate of discovered) {
+-    terminateClient(candidate)
++    await terminateClient(candidate)
+   }
+   return {
+-    ok: discovered.every((w) => !clientAlive(w)),
++    ok: (await Promise.all(discovered.map(async (w) => !(await clientAlive(w))))).every(Boolean),
+     detail: discovered.length
+       ? `monitor recovered by title discovery: ${discovered.join(", ")} closed`
+       : "no monitor window found — already gone",
+diff --git a/src/registry/placement.ts b/src/registry/placement.ts
+index 8056adf..02a5ce2 100644
+--- a/src/registry/placement.ts
++++ b/src/registry/placement.ts
+@@ -2,26 +2,39 @@
+  * position relative to the controlling opencode client. Tree reads go
+  * through `herbstclient dump` (one round trip for the whole subtree — the
+  * repo doctrine: tree-shaped reads, not per-leaf queries). */
+-import { execFileSync, spawn as nodeSpawn } from "node:child_process"
++import { spawn as nodeSpawn } from "node:child_process"
+ import { readFileSync, readdirSync } from "node:fs"
+ import { logger } from "../infra/log"
+ 
+-/** Synchronous herbstclient read/command; null on any failure.
++/** Awaitable herbstclient read/command; null on any failure.
+  *
+- * A probe miss is a catastrophic-failure signal — COLLECTED as a log event
+- * (never silenced, never leaked raw to the terminal). Callers handle the
+- * null return. */
+-export function hc(args: string[]): string | null {
++ * THE AWAITABLE CONTRACT: every hlwm-touching function is async (a
++ * spawn never blocks the plugin host's event loop — the synchronous
++ * execFileSync layer wedged mid-begin); the PURE tier (dump parsing,
++ * title match, tag-name sanitizers) stays sync. A probe miss is a
++ * catastrophic-failure signal — COLLECTED as a log event (never
++ * silenced, never leaked raw to the terminal). Callers handle the
++ * null return. The 5-second timeout is the dots wrapper convention. */
++export async function hc(args: string[]): Promise<string | null> {
+   try {
+-    const out = execFileSync("herbstclient", args, {
+-      encoding: "utf8",
++    const proc = Bun.spawn(["herbstclient", ...args], {
++      stdout: "pipe",
++      stderr: "pipe",
+       timeout: 5000,
+-      stdio: ["ignore", "pipe", "pipe"],
+-    }).trim()
+-    return out
++    })
++    const [out, err] = await Promise.all([
++      new Response(proc.stdout).text(),
++      new Response(proc.stderr).text(),
++    ])
++    const code = await proc.exited
++    if (code !== 0) {
++      const stderr = err.trim()
++      logger.warn("hlwm", `probe miss: herbstclient ${args.join(" ")}`, stderr ? { stderr } : undefined)
++      return null
++    }
++    return out.trim()
+   } catch (e) {
+-    const stderr = (e as { stderr?: Buffer }).stderr?.toString().trim()
+-    logger.warn("hlwm", `probe miss: herbstclient ${args.join(" ")}`, stderr ? { stderr } : undefined)
++    logger.warn("hlwm", `probe miss: herbstclient ${args.join(" ")}`, { stderr: String(e) })
+     return null
+   }
+ }
+@@ -34,25 +47,109 @@ export function hcAsync(args: string[]): void {
+ 
+ // ── window helpers ───────────────────────────────────────────────────────────
+ 
+-export function clientAlive(winid: string): boolean {
+-  return winid.startsWith("0x") && hc(["attr", `clients.${winid}.winid`]) === winid
++// ── the HlwmQueue monoid (pure construction, ONE awaited exec) ──────────────
++
++/** One executed command's outcome (fail-soft: never throws). */
++export interface HlwmOutcome {
++  readonly argv: readonly string[]
++  readonly ok: boolean
++  readonly stdout: string
++}
++
++/** The batch result: `ok` aggregates, `failed` names the first failing
++ *  command's index (abort mode) or null (continue mode), `value` is the
++ *  last SUCCESSFUL command's stdout (the composes-then-reads idiom). */
++export interface HlwmBatch {
++  readonly ok: boolean
++  readonly failed: number | null
++  readonly outcomes: readonly HlwmOutcome[]
++  /** the last successful command's stdout, or null */
++  readonly value: string | null
++}
++
++const EMPTY_ARGVS: readonly (readonly string[])[] = []
++
++/**
++ * The HlwmQueue: a chainable, IMMUTABLE command queue — the monoid over
++ * herbstclient commands. Construction is PURE (frozen at every step, no
++ * WM round trip); `exec()` runs the WHOLE constructed chain once, then
++ * awaits its commands in order under the caller's screen lock
++ * ("continue" runs every command fail-soft; "abort" stops the batch at
++ * the first failure).
++ *
++ *   const batch = HcQueue.of("add", tag).do("move", tag).do("use", tag)
++ *   const result = await batch.exec()
++ *   if (result.failed === 1) await HcQueue.of("use", tag).exec() // fallback
++ *
++ * Monoid laws: `HcQueue.empty` is the identity (`empty.append(q) === q`
++ * up to value), `append` is associative; `do` appends one command.
++ */
++export class HcQueue {
++  private constructor(private readonly argvs: readonly (readonly string[])[]) {}
++
++  /** the identity element (composes everything, executes nothing) */
++  static readonly empty = new HcQueue(EMPTY_ARGVS)
++
++  /** one-command queue */
++  static of(...argv: string[]): HcQueue {
++    return new HcQueue([argv])
++  }
++
++  /** append one command (pure — returns a NEW frozen queue) */
++  do(...argv: string[]): HcQueue {
++    return new HcQueue([...this.argvs, argv])
++  }
++
++  /** the monoid composition: q.append(r) runs q before r */
++  append(other: HcQueue): HcQueue {
++    return new HcQueue([...this.argvs, ...other.argvs])
++  }
++
++  get size(): number {
++    return this.argvs.length
++  }
++
++  /** execute the constructed chain ONCE. */
++  async exec(mode: "continue" | "abort" = "continue"): Promise<HlwmBatch> {
++    const outcomes: HlwmOutcome[] = []
++    let failed: number | null = null
++    let value: string | null = null
++    for (let i = 0; i < this.argvs.length; i++) {
++      const argv = this.argvs[i]
++      const stdout = await hc([...argv])
++      const outcome: HlwmOutcome = { argv, ok: stdout !== null, stdout: stdout ?? "" }
++      if (outcome.ok) value = stdout
++      outcomes.push(outcome)
++      if (!outcome.ok) {
++        failed = i
++        if (mode === "abort") break
++      }
++    }
++    return { ok: failed === null, failed, outcomes, value }
++  }
++}
++
++// ── window helpers (awaitable — every one spawns) ───────────────────────────
++
++export async function clientAlive(winid: string): Promise<boolean> {
++  return winid.startsWith("0x") && (await hc(["attr", `clients.${winid}.winid`])) === winid
+ }
+ 
+-export function clientTitle(winid: string): string | null {
++export async function clientTitle(winid: string): Promise<string | null> {
+   return hc(["attr", `clients.${winid}.title`])
+ }
+ 
+-export function clientPid(winid: string): number {
+-  return Number(hc(["attr", `clients.${winid}.pid`]) ?? 0) || 0
++export async function clientPid(winid: string): Promise<number> {
++  return Number((await hc(["attr", `clients.${winid}.pid`])) ?? 0) || 0
+ }
+ 
+ /** The focused client's winid, or null. */
+-export function focusedWinid(): string | null {
++export async function focusedWinid(): Promise<string | null> {
+   return hc(["attr", "clients.focus.winid"])
+ }
+ 
+-export function clientFloating(winid: string): boolean {
+-  return hc(["attr", `clients.${winid}.floating`]) === "true"
++export async function clientFloating(winid: string): Promise<boolean> {
++  return (await hc(["attr", `clients.${winid}.floating`])) === "true"
+ }
+ 
+ /** Terminates one SPECIFIC, OWNED client by terminating its process tree —
+@@ -60,9 +157,9 @@ export function clientFloating(winid: string): boolean {
+  * wrong windows before; the pty close also races). The WM's `destroy` event
+  * is the source of truth: kill the pid, the terminal exits, the destroy
+  * hook arrives, the registry reacts. */
+-export function terminateClient(winid: string): boolean {
+-  if (!clientAlive(winid)) return false
+-  const pid = clientPid(winid)
++export async function terminateClient(winid: string): Promise<boolean> {
++  if (!(await clientAlive(winid))) return false
++  const pid = await clientPid(winid)
+   if (!pid) return false
+   terminate(pid) // TERM, then KILL
+   return true
+@@ -126,14 +223,14 @@ export function findFramePath(root: FrameNode, winid: string): string | null {
+ }
+ 
+ /** The tag a client lives on (clients.<w>.tag is read-only in this build). */
+-export function tagOfClient(winid: string): string | null {
++export async function tagOfClient(winid: string): Promise<string | null> {
+   return hc(["attr", `clients.${winid}.tag`])
+ }
+ 
+ /** Whether a tag with this name currently exists. */
+-export function tagExists(name: string): boolean {
++export async function tagExists(name: string): Promise<boolean> {
+   for (let i = 1; i <= 30; i++) {
+-    const tag = hc(["attr", `tags.${i}.name`])
++    const tag = await hc(["attr", `tags.${i}.name`])
+     if (!tag) break
+     if (tag === name) return true
+   }
+@@ -142,15 +239,15 @@ export function tagExists(name: string): boolean {
+ 
+ /** All hlwm clients whose title starts with the prefix — the fallback for
+  * windows spawned outside the tracked flow (manual spawns, crash recovery). */
+-export function findClientsByTitle(prefix: string): string[] {
++export async function findClientsByTitle(prefix: string): Promise<string[]> {
+   const found: string[] = []
+   for (let i = 1; i <= 30; i++) {
+-    const tag = hc(["attr", `tags.${i}.name`])
++    const tag = await hc(["attr", `tags.${i}.name`])
+     if (!tag) break
+-    const dump = hc(["dump", tag]) ?? ""
++    const dump = (await hc(["dump", tag])) ?? ""
+     for (const winid of dump.match(/0x[0-9a-f]+/g) ?? []) {
+       if (found.includes(winid)) continue
+-      const title = hc(["attr", `clients.${winid}.title`]) ?? ""
++      const title = (await hc(["attr", `clients.${winid}.title`])) ?? ""
+       if (title.startsWith(prefix)) found.push(winid)
+     }
+   }
+@@ -263,17 +360,17 @@ export interface PlacementResult {
+ 
+ /** Resolves one client's placement relative to the controlling opencode
+  * client (the fleet's spatial vocabulary: tag, frame, relative position). */
+-export function resolvePlacement(winid: string, mainWinid?: string | null): PlacementResult {
+-  const tag = tagOfClient(winid) ?? ""
+-  const focused = focusedWinid() === winid
+-  const floating = clientFloating(winid)
++export async function resolvePlacement(winid: string, mainWinid?: string | null): Promise<PlacementResult> {
++  const tag = (await tagOfClient(winid)) ?? ""
++  const focused = (await focusedWinid()) === winid
++  const floating = await clientFloating(winid)
+   const base: PlacementResult = { tag, framePath: "", relativeToMain: "unknown", focused, floating }
+   if (!tag) return base
+ 
+-  const mainTag = mainWinid ? tagOfClient(mainWinid) : null
++  const mainTag = mainWinid ? await tagOfClient(mainWinid) : null
+   if (mainWinid && mainTag && mainTag !== tag) return { ...base, relativeToMain: "other-tag" }
+ 
+-  const root = parseDump(hc(["dump", tag]) ?? "")
++  const root = parseDump((await hc(["dump", tag])) ?? "")
+   if (!root) return base
+   const framePath = findFramePath(root, winid) ?? ""
+   const mainPath = mainWinid ? findFramePath(root, mainWinid) : null
+diff --git a/src/registry/store.ts b/src/registry/store.ts
+index ed3b837..cd785c7 100644
+--- a/src/registry/store.ts
++++ b/src/registry/store.ts
+@@ -5,7 +5,7 @@
+  * spawned that the registry lost (crash before the write) are ADOPTED back
+  * in, so close_workspace still owns everything on screen. */
+ import type { JsonStorage } from "../infra/state"
+-import type { CleanupReport, ResourceDescriptor } from "./resources"
++import type { CleanupReport, ResourceDescriptor, ResourceKind } from "./resources"
+ import { makeDescriptor, runCleanup } from "./resources"
+ import {
+   clientAlive,
+@@ -62,6 +62,18 @@ export interface ReconcileResult {
+ const MONITOR_TITLE_PREFIXES = ["engage-control-panel", "opencode-engage-panel", "engage-fleet-panel", "opencode-engage-fleet", "opencode-engage-tui"]
+ const CONSOLE_TITLE_PREFIX = "engage-console"
+ 
++/** The resource LIVENESS probes, kind-keyed (the object unwrap of the
++ *  branch chain — each probe awaits its own hlwm read): window → the
++ *  client's liveness, falling back to the recorded pid when the spawn
++ *  crashed between spawn and capture; workspace → the tag's existence;
++ *  watchdog → the pid; ipc → the socket file. */
++const LIVENESS_PROBES: Record<ResourceKind, (handle: ResourceDescriptor) => Promise<boolean>> = {
++  window: async (h) => h.winid ? clientAlive(h.winid) : (!!h.pid && pidAlive(h.pid)),
++  workspace: async (h) => !!h.tag && (await tagExists(h.tag)),
++  watchdog: async (h) => !!h.pid && pidAlive(h.pid),
++  ipc: async (h) => !!h.path && fileExists(h.path),
++}
++
+ export async function reconcileResources(storage: JsonStorage): Promise<ReconcileResult> {
+   const result: ReconcileResult = { deadMarked: [], adopted: [], live: [] }
+   const handles = await listResources(storage)
+@@ -70,20 +82,7 @@ export async function reconcileResources(storage: JsonStorage): Promise<Reconcil
+   // 1. heal live descriptors whose resource died
+   for (const handle of handles) {
+     if (handle.state !== "live") continue
+-    let alive: boolean
+-    if (handle.kind === "window") {
+-      alive = !!handle.winid && clientAlive(handle.winid)
+-      // a handle with no winid (crash between spawn and capture) is only
+-      // alive while its recorded pid lives
+-      if (!handle.winid) alive = !!handle.pid && pidAlive(handle.pid)
+-    } else if (handle.kind === "workspace") {
+-      alive = !!handle.tag && tagExists(handle.tag)
+-    } else if (handle.kind === "watchdog") {
+-      alive = !!handle.pid && pidAlive(handle.pid)
+-    } else {
+-      // ipc: alive while the socket file exists
+-      alive = !!handle.path && fileExists(handle.path)
+-    }
++    const alive = await LIVENESS_PROBES[handle.kind](handle)
+     if (!alive) {
+       handle.state = "closed"
+       handle.lastCleanup = { ts: new Date().toISOString(), detail: "resource died (reconciled)", ok: true }
+@@ -107,14 +106,14 @@ export async function reconcileResources(storage: JsonStorage): Promise<Reconcil
+     handles2.filter((h) => h.kind === "window" && h.state === "live").map((h) => h.winid ?? ""),
+   )
+   for (const prefix of MONITOR_TITLE_PREFIXES) {
+-    for (const winid of findClientsByTitle(prefix)) {
++    for (const winid of await findClientsByTitle(prefix)) {
+       if (trackedWinids.has(winid)) continue
+       handles2.push(
+         makeDescriptor({
+           kind: "window",
+           component: "fleet-monitor",
+           winid,
+-          pid: clientPid(winid),
++          pid: await clientPid(winid),
+           description: `adopted control panel window ${winid} (crash recovery)`,
+         }),
+       )
+@@ -122,16 +121,16 @@ export async function reconcileResources(storage: JsonStorage): Promise<Reconcil
+       mutated = true
+     }
+   }
+-  for (const winid of findClientsByTitle(CONSOLE_TITLE_PREFIX)) {
++  for (const winid of await findClientsByTitle(CONSOLE_TITLE_PREFIX)) {
+     if (trackedWinids.has(winid)) continue
+-    const title = clientTitle(winid) ?? ""
++    const title = (await clientTitle(winid)) ?? ""
+     const node = title.replace(`${CONSOLE_TITLE_PREFIX} `, "") || "unknown"
+     handles2.push(
+       makeDescriptor({
+         kind: "window",
+         component: "fleet-consoles",
+         winid,
+-        pid: clientPid(winid),
++        pid: await clientPid(winid),
+         description: `adopted console ${node} ${winid} (crash recovery)`,
+       }),
+     )
+diff --git a/src/workspace/tag.ts b/src/workspace/tag.ts
+index 59d6985..8af1f1a 100644
+--- a/src/workspace/tag.ts
++++ b/src/workspace/tag.ts
+@@ -16,6 +16,7 @@ import {
+   hc,
+   focusedWinid,
+   tagExists,
++  HcQueue,
+ } from "../registry/placement"
+ 
+ import { emptyFleetState } from "../fleet"
+@@ -32,45 +33,45 @@ import { assertFleetLayout, mainsList, pruneConsoles, ensureFleetConsoles, clean
+ export { findOpencodeClient }
+ 
+ // ── the workspace resource's cleanup handler ────────────────────────────────
+-registerCleanupHandler("project-tag", (descriptor: ResourceDescriptor): CleanupResult => {
++registerCleanupHandler("project-tag", async (descriptor: ResourceDescriptor): Promise<CleanupResult> => {
+   const tag = descriptor.tag ?? ""
+   if (!tag) return { ok: false, detail: "workspace handle carries no tag" }
+-  if (!tagExists(tag)) return { ok: true, detail: `tag "${tag}" already gone` }
++  if (!(await tagExists(tag))) return { ok: true, detail: `tag "${tag}" already gone` }
+   // destination: the default tag (or the first other tag) — the project tag
+   // CANNOT be merged while viewed, so switch to the destination first
+-  let destination = hc(["attr", "tags.by-name.default.name"])
++  let destination = await hc(["attr", "tags.by-name.default.name"])
+   if (!destination) {
+-    for (const name of otherTagNames(tag)) {
++    for (const name of await otherTagNames(tag)) {
+       destination = name
+       break
+     }
+   }
+   if (!destination) return { ok: false, detail: `no destination tag to merge "${tag}" into` }
+-  const prevView = hc(["attr", "tags.focus.name"])
+-  if (prevView === tag) hc(["use", destination])
++  const prevView = await hc(["attr", "tags.focus.name"])
++  if (prevView === tag) await hc(["use", destination])
+   // the consolidation contract: the main opencode editor leaves the project
+   // tag BEFORE the tag collapses — the working state is clean, the editor
+   // never rides through the merge
+-  const mainWinid = findOpencodeClient(null)
+-  if (mainWinid && hc(["attr", `clients.${mainWinid}.tag`]) === tag) {
+-    hc(["jumpto", mainWinid])
+-    if (hc(["move", destination]) === null) {
+-      hc(["use", destination])
+-      hc(["bring", mainWinid])
++  const mainWinid = await findOpencodeClient(null)
++  if (mainWinid && (await hc(["attr", `clients.${mainWinid}.tag`])) === tag) {
++    const move = await HcQueue.of("jumpto", mainWinid).do("move", destination).exec()
++    if (move.failed !== null) {
++      await HcQueue.of("use", destination).do("bring", mainWinid).exec()
+     }
+   }
+-  if (hc(["merge_tag", tag, destination]) === null) {
+-    if (prevView && prevView !== tag) hc(["use", prevView])
++  const merged = await hc(["merge_tag", tag, destination])
++  if (merged === null) {
++    if (prevView && prevView !== tag) await hc(["use", prevView])
+     return { ok: false, detail: `merge_tag "${tag}" -> "${destination}" failed` }
+   }
+-  if (prevView && prevView !== tag && prevView !== destination) hc(["use", prevView])
++  if (prevView && prevView !== tag && prevView !== destination) await hc(["use", prevView])
+   return { ok: true, detail: `workspace tag "${tag}" merged into "${destination}" (clients preserved)` }
+ })
+ 
+-function otherTagNames(except: string): string[] {
++async function otherTagNames(except: string): Promise<string[]> {
+   const out: string[] = []
+   for (let i = 1; i <= 30; i++) {
+-    const name = hc(["attr", `tags.${i}.name`])
++    const name = await hc(["attr", `tags.${i}.name`])
+     if (!name) break
+     if (name !== except) out.push(name)
+   }
+@@ -151,31 +152,31 @@ export async function beginProject(
+       return { tag, opencode, detail: `${guard}; could not allocate a fresh tag "${tag}"` }
+     }
+   }
+-  // THE ORDERING CONTRACT: move the editor first, then focus the tag.
+-  // The WM sequence runs under the SCREEN lock (hlwm monitors_locked —
+-  // the rofi-script convention): the operator's bindings cannot race
+-  // the moves, and the release is failure-safe (finally)
+-  hc(["lock"])
++  // THE ORDERING CONTRACT: move the editor first, then focus the tag —
++  // composed as ONE HcQueue and executed ONCE under the SCREEN lock
++  // (hlwm monitors_locked — the rofi-script convention): the operator's
++  // bindings cannot race the moves, and the release is failure-safe
++  await hc(["lock"])
+   try {
+     if (opencode) {
+-      hc(["jumpto", opencode]) // focus is authoritative for `move`
+-      if (hc(["move", tag]) === null) {
+-        // this hlwm build lacks `move <tag>`: fall back to bring-after-use
+-        hc(["use", tag])
+-        hc(["bring", opencode])
++      // focus is authoritative for `move`; the fallback is the SEPARATE
++      // bring-after-use queue (this hlwm build may lack `move <tag>`)
++      const move = await HcQueue.of("jumpto", opencode).do("move", tag).exec()
++      if (move.failed === 1) {
++        await HcQueue.of("use", tag).do("bring", opencode).exec()
+       } else {
+-        hc(["use", tag]) // the view follows the editor
++        await HcQueue.of("use", tag).exec() // the view follows the editor
+       }
+     } else {
+-      hc(["use", tag]) // no editor found: just open the tag
++      await HcQueue.of("use", tag).exec() // no editor found: just open the tag
+     }
+     // RESTORE the tag to a clean layout: load collapses every split in the
+     // tiling tree back to a single leaf frame (unmentioned clients fall back
+     // into it), so the correct layout is always recreated from scratch
+-    resetTagLayout(tag)
+-    if (opencode) hc(["jumpto", opencode])
++    await resetTagLayout(tag).exec()
++    if (opencode) await hc(["jumpto", opencode])
+   } finally {
+-    hc(["unlock"])
++    await hc(["unlock"])
+   }
+   const monitor = await ensureMonitor(name)
+   const layoutClients = [opencode, monitor.winid].filter(Boolean) as string[]
+@@ -190,16 +191,18 @@ export async function beginProject(
+     const layout = right && left
+       ? `(split horizontal:0.3333:0 ${left} ${right})`
+       : `(clients horizontal:0 ${layoutClients.join(" ")})`
+-    // the layout load is its own locked region (same guards)
+-    hc(["lock"])
++    // the layout region composed THEN executed once — its own locked
++    // region (same guards as the move burst)
++    const region = HcQueue.of("load", tag, layout)
++    if (right && left) region.do("attr", "tags.focus.tiling.root.1.selection", "0")
++    // the opencode agent window takes 1/3 of the width; the panel frame the
++    // rest — no split dance: the layout above already fixed the geometry
++    if (opencode) region.do("jumpto", opencode)
++    await hc(["lock"])
+     try {
+-      hc(["load", tag, layout])
+-      if (right && left) hc(["attr", "tags.focus.tiling.root.1.selection", "0"])
+-      // the opencode agent window takes 1/3 of the width; the panel frame the
+-      // rest — no split dance: the layout above already fixed the geometry
+-      if (opencode) hc(["jumpto", opencode])
++      await region.exec()
+     } finally {
+-      hc(["unlock"])
++      await hc(["unlock"])
+     }
+   }
+ 
+@@ -250,11 +253,12 @@ export async function beginProject(
+   return { tag, opencode, detail }
+ }
+ 
+-/** RESTORES a tag to a clean single-frame layout: `load` replaces the whole
+- * tiling tree, removing every split; clients already on the tag fall back
+- * into the one leaf frame. */
+-export function resetTagLayout(tag: string): void {
+-  hc(["load", tag, "(clients grid:0)"])
++/** RESTORES a tag to a clean single-frame layout — a PURE queue (the
++ * `load` replaces the whole tiling tree, removing every split; clients
++ * already on the tag fall back into the one leaf frame); the caller
++ * `.exec()`s it inside its own screen-locked region. */
++export function resetTagLayout(tag: string): HcQueue {
++  return HcQueue.of("load", tag, "(clients grid:0)")
+ }
+ 
+ /**
+@@ -305,19 +309,19 @@ export async function joinWorkspace(
+     return `workspace join refused — orchestrator acquisition: ${acquisition.reason} (no windows were moved)`
+   }
+   const myWinid = acquisition.client!.wid
+-  // move FIRST, then focus the tag (the ordering contract, join edition)
+-  // — under the SCREEN lock, failure-safe, like the fresh begin
+-  hc(["lock"])
++  // move FIRST, then focus the tag (the ordering contract, join edition) —
++  // composed as ONE HcQueue and executed ONCE under the SCREEN lock,
++  // failure-safe, like the fresh begin
++  await hc(["lock"])
+   try {
+-    hc(["jumpto", myWinid])
+-    if (hc(["move", tag]) === null) {
+-      hc(["use", tag])
+-      hc(["bring", myWinid])
++    const move = await HcQueue.of("jumpto", myWinid).do("move", tag).exec()
++    if (move.failed === 1) {
++      await HcQueue.of("use", tag).do("bring", myWinid).exec()
+     } else {
+-      hc(["use", tag])
++      await HcQueue.of("use", tag).exec()
+     }
+   } finally {
+-    hc(["unlock"])
++    await hc(["unlock"])
+   }
+   // the join binds this session to the delegate machinery: the shared
+   // state (rotation, queue, availability) IS the binding

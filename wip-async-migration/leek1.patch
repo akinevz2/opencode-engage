@@ -1,0 +1,15 @@
+diff --git a/src/workspace/tag.ts b/src/workspace/tag.ts
+index 59d6985..b68a429 100644
+--- a/src/workspace/tag.ts
++++ b/src/workspace/tag.ts
+@@ -377,8 +377,8 @@ export async function adoptPrompt(
+   // adopt only runs when no project exists yet, so the fresh tag is focused
+   const current = hc(["attr", "tags.focus.name"]) ?? "engage"
+   let verified = current
+-  if (current && hc(["rename", current, tag]) !== null) {
+-    verified = hc(["attr", "tags.focus.name"]) ?? current
++  if (current && (await hc(["rename", current, tag])) !== null) {
++    verified = await hc(["attr", "tags.focus.name"]) ?? current
+     if (verified === current) {
+       // rename did not stick (invalid name) — keep the computed tag only if
+       // the wm confirmed it

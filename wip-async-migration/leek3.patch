@@ -1,0 +1,57 @@
+diff --git a/src/workspace/tag.ts b/src/workspace/tag.ts
+index 59d6985..2bb5e27 100644
+--- a/src/workspace/tag.ts
++++ b/src/workspace/tag.ts
+@@ -111,11 +111,11 @@ export function listTags(): string[] {
+  * windows into the project view.
+  */
+ export function collapseTags(): number {
+-  const viewed = hc(["attr", "tags.focus.name"]) ?? listTags()[0]
++  const viewed = await hc(["attr", "tags.focus.name"]) ?? listTags()[0]
+   let merged = 0
+   for (const name of listTags()) {
+     if (name === viewed) continue
+-    if (hc(["merge_tag", name, viewed]) !== null) merged++
++    if ((await hc(["merge_tag", name, viewed])) !== null) merged++
+   }
+   return merged
+ }
+@@ -142,12 +142,12 @@ export async function beginProject(
+   // is NOT this session
+   const opencode = findOpencodeClient(sessionWinid ?? null)
+   const tag = sanitizeTag(name || "engage")
+-  if (hc(["add", tag]) === null) {
++  if ((await hc(["add", tag])) === null) {
+     // a tag with this name already exists — set it aside so the fresh
+     // allocation succeeds
+     const stamp = new Date().toISOString().replace(/[^0-9]/g, "").slice(-6)
+-    hc(["rename", tag, `${tag}-old-${stamp}`])
+-    if (hc(["add", tag]) === null) {
++    await hc(["rename", tag, `${tag}-old-${stamp}`])
++    if ((await hc(["add", tag])) === null) {
+       return { tag, opencode, detail: `${guard}; could not allocate a fresh tag "${tag}"` }
+     }
+   }
+@@ -173,7 +173,7 @@ export async function beginProject(
+     // tiling tree back to a single leaf frame (unmentioned clients fall back
+     // into it), so the correct layout is always recreated from scratch
+     resetTagLayout(tag)
+-    if (opencode) hc(["jumpto", opencode])
++    if (opencode) hcAsync(["jumpto", opencode])
+   } finally {
+     hc(["unlock"])
+   }
+@@ -205,10 +205,10 @@ export async function beginProject(
+ 
+   // stash other opencode-session windows that the setup pulled onto the tag
+   for (const winid of otherOpencodeClients(opencode)) {
+-    const clientTag = hc(["attr", `clients.${winid}.tag`])
+-    const viewed = hc(["attr", "tags.focus.name"])
++    const clientTag = await hc(["attr", `clients.${winid}.tag`])
++    const viewed = await hc(["attr", "tags.focus.name"])
+     if (clientTag && clientTag === viewed && winid !== monitor.winid) {
+-      hc(["attr", `clients.${winid}.minimized`, "true"])
++      await hc(["attr", `clients.${winid}.minimized`, "true"])
+     }
+   }
+   const detail = `${guard}; fresh tag "${tag}"; observer: ${monitor.detail}; opencode ${opencode ?? "?"} focused`

@@ -1,0 +1,95 @@
+diff --git a/src/index.ts b/src/index.ts
+index 7c13847..7004c14 100644
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -704,8 +704,8 @@ export default Plugin.define({
+             makeDescriptor({
+               kind: "window",
+               component: "fleet-consoles",
+-              winid: window.winid,
+-              pid: window.pid,
++              winid: (window as AgentWindow).winid,
++              pid: (window as AgentWindow).pid,
+               dependsOn: owner ? [owner.id] : undefined,
+               description:
+                 shape === "interact"
+@@ -719,7 +719,7 @@ export default Plugin.define({
+           void reportToDaemon({ kind: "refresh" })
+           const context =
+             shape === "interact"
+-              ? window.sessionID
++              ? (window as AgentWindow).sessionID
+                 ? `\ncontext: submit with fleet_prompt (${window.sessionID})`
+                 : "\ncontext: sessionID unresolved (foreign workdir or slow start) — fleet_prompt unavailable; type in the window"
+               : ""
+@@ -817,7 +817,7 @@ export default Plugin.define({
+           // spawn NOW when a workspace is open (the confirmation contract)
+           const state = await getState()
+           let spawnDetail = ""
+-          if (config && state.project?.tag && tagExists(state.project.tag)) {
++          if (config && state.project?.tag && await tagExists(state.project.tag)) {
+             await pruneConsoles(state, storage)
+             const consoles = await ensureFleetConsoles(config, state, storage)
+             spawnDetail = consoles.length
+@@ -870,7 +870,7 @@ export default Plugin.define({
+           // ── join mode: an existing project workspace — unless the caller
+           // wants a PARALLEL one (fresh=true skips the join; the previous
+           // project's tag stays live and registry-owned) ─────────────────
+-          if (!fresh && state.project?.tag && tagExists(state.project.tag)) {
++          if (!fresh && state.project?.tag && await tagExists(state.project.tag)) {
+             return ok(await withWorkspaceLock(
+               storage,
+               async () => joinWorkspace(state, storage, config, String(context.sessionID), name ? String(name) : undefined),
+diff --git a/src/layout/bst.ts b/src/layout/bst.ts
+index bfc3de3..e4c1c71 100644
+--- a/src/layout/bst.ts
++++ b/src/layout/bst.ts
+@@ -47,13 +47,13 @@ export interface TagRoles {
+ 
+ /** classify the tag's live windows by role (title-based; the interact
+  *  and console titles are fleet-owned, the OC main is the agent). */
+-export function rolesOf(tag: string, knownMains: Iterable<string> = []): TagRoles {
++export async function rolesOf(tag: string, knownMains: Iterable<string> = []): Promise<TagRoles> {
+   const roles: TagRoles = { tag, mains: [], panel: null, consoles: [], interact: [], extra: [] }
+-  const dump = hc(["dump", tag]) ?? ""
+-  const all = [...new Set(dump.match(/0x[0-9a-f]+/g) ?? [])].filter((w) => clientAlive(w))
++  const dump = (await hc(["dump", tag])) ?? ""
++  const all = [...new Set(dump.match(/0x[0-9a-f]+/g) ?? [])].filter((w) => (await clientAlive(w)))
+   const known = new Set(knownMains)
+   for (const w of all) {
+-    const title = clientTitle(w) ?? ""
++    const title = (await clientTitle(w)) ?? ""
+     if (title === PANEL_TITLE) roles.panel = w
+     else if (title.startsWith(INTERACT_PREFIX)) roles.interact.push(w)
+     else if (title.startsWith(CONSOLE_PREFIX)) roles.consoles.push(w)
+@@ -89,7 +89,7 @@ export function fleetSpecFor(roles: TagRoles, panelFraction = 0.18): LayoutSpec
+  *  it atomically. Never closes anything — displaced windows are
+  *  re-framed, not killed. */
+ export function heal(tag: string, knownMains: Iterable<string> = []): { ok: boolean; roles: TagRoles } {
+-  const roles = rolesOf(tag, knownMains)
++  const roles = (await rolesOf(tag, knownMains))
+   const ok = apply(tag, fleetSpecFor(roles))
+   return { ok, roles }
+ }
+diff --git a/src/workspace/tag.ts b/src/workspace/tag.ts
+index 59d6985..8c07216 100644
+--- a/src/workspace/tag.ts
++++ b/src/workspace/tag.ts
+@@ -70,7 +70,7 @@ registerCleanupHandler("project-tag", (descriptor: ResourceDescriptor): CleanupR
+ function otherTagNames(except: string): string[] {
+   const out: string[] = []
+   for (let i = 1; i <= 30; i++) {
+-    const name = hc(["attr", `tags.${i}.name`])
++    const name = await hc(["attr", `tags.${i}.name`])
+     if (!name) break
+     if (name !== except) out.push(name)
+   }
+@@ -96,7 +96,7 @@ export function sanitizeTag(name: string): string {
+ export function listTags(): string[] {
+   const out: string[] = []
+   for (let i = 1; i <= 30; i++) {
+-    const name = hc(["attr", `tags.${i}.name`])
++    const name = await hc(["attr", `tags.${i}.name`])
+     if (!name) break
+     out.push(name)
+   }
