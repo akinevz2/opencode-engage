@@ -19,7 +19,8 @@
   ],
   "scripts": {
     "test": "bun test",
-    "typecheck": "bunx tsc --noEmit"
+    "typecheck": "bunx tsc --noEmit",
+    "postinstall": "node scripts/align-opentui-env.mjs"
   },
   "dependencies": {
     "@opencode/plugin": "latest",
