@@ -1134,6 +1134,24 @@ export default Plugin.define({
           existing.project = null // supersede: the adoption re-records it
           await adoptPrompt(existing, save, phrase)
           await save(existing)
+          // BARE /engage (no follow-up): the workspace is open, nothing was
+          // asked — the agent is sent the BOOTSTRAP instead of a pass-through
+          // (an empty message would be meaningless): save the workspace,
+          // index the local models, then ask the operator what to continue
+          if (phrase === "") {
+            await c.session.prompt({
+              sessionID,
+              text: [
+                "Engage started bare — a fresh workspace is open and NO request was given. Bootstrap order:",
+                "a) WORKSPACE SAVE: persist this workspace's state now — the project definition into the durable registry (engage_init with the session's current goal, or engage_status + a project record when continuing), so the tag, its resources and the cleanups survive a restart.",
+                "b) INDEX LOCAL MODELS: probe every configured node with engage_probe (Unsloth presence, VRAM, the OpenAI-compatible model list), then persist the valid model sets with engage config_set — roles re-assign automatically (biggest VRAM = planner).",
+                "c) INQUIRE: ask the user with the question tool what sorts of unfinished tasks they wish to continue with; adopt each answer as an engage delegation or a project note.",
+                "Work in this order; do not skip (b) before (c) — the continuation question is model-grounded.",
+              ].join("\n"),
+              delivery,
+            })
+            return
+          }
           await c.session.prompt({
             sessionID,
             // THE PASS-THROUGH: the workspace setup (the observer, the tag,
