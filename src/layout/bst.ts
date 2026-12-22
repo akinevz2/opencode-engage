@@ -85,12 +85,40 @@ export function fleetSpecFor(roles: TagRoles, panelFraction = 0.18): LayoutSpec 
   return { kind: "split", split: "vertical", fraction: panelFraction, focus: 1, children: [top, bottom] }
 }
 
+/** The WORKER-TUI composition: when the workspace runs one or more
+ *  interact consoles (the delegate worker-agent TUIs), they leave the
+ *  hidden tab stack and take their OWN VISIBLE frame, adjacent to the
+ *  main agent's — the delegation surface lives in front of the
+ *  operator (send over the IPC, watch the screen). The read-only mini
+ *  consoles stay as hidden tabs in the leftover frame. */
+export function workerSpecFor(roles: TagRoles, panelFraction = 0.18): LayoutSpec {
+  // no interact consoles → the legacy composition exactly
+  if (roles.interact.length === 0) return fleetSpecFor(roles)
+  const consoles = roles.consoles.map((w) => w.trim())
+  const interact = roles.interact.map((w) => w.trim())
+  const mains = roles.mains.map((w) => w.trim())
+  const top: LayoutSpec = { kind: "clients", max: true, clients: roles.panel ? [roles.panel] : [] }
+  const workerFrame: LayoutSpec = { kind: "clients", max: false, clients: interact }
+  const right: LayoutSpec =
+    consoles.length > 0
+      ? { kind: "split", split: "vertical", fraction: 0.5, focus: 0, children: [workerFrame, { kind: "clients", max: true, clients: consoles }] }
+      : workerFrame
+  const bottom: LayoutSpec = {
+    kind: "split",
+    split: "horizontal",
+    fraction: 0.5,
+    focus: 0,
+    children: [{ kind: "clients", max: true, clients: mains }, right],
+  }
+  return { kind: "split", split: "vertical", fraction: panelFraction, focus: 1, children: [top, bottom] }
+}
+
 /** HEAL: classify the tag's live windows, recompose the contract, apply
  *  it atomically. Never closes anything — displaced windows are
  *  re-framed, not killed. */
 export function heal(tag: string, knownMains: Iterable<string> = []): { ok: boolean; roles: TagRoles } {
   const roles = rolesOf(tag, knownMains)
-  const ok = apply(tag, fleetSpecFor(roles))
+  const ok = apply(tag, workerSpecFor(roles))
   return { ok, roles }
 }
 

@@ -36,6 +36,7 @@ import { warmup } from "./node/api"
 import { chat, extractJson } from "./node/api"
 import { isRole, markNodeAvailability, type ForumTally, type Role } from "./fleet"
 import { validateAgentResponse } from "./contracts"
+import { rolesOf, workerSpecFor } from "./layout/bst"
 import "./panel/window" // side-effect: registers the panel's cleanup handler
 import "./console/mini" // side-effect: registers the console's cleanup handler
 import "./workspace/tag" // side-effect: registers the workspace's cleanup handler
@@ -715,6 +716,17 @@ export default Plugin.define({
           )
           const tag = state.project?.tag ?? "engage"
           assertFleetLayout(tag, mainsList(state), panelWinid(), Object.values(state.fleet.consoles).map((w) => w.winid))
+          if (shape === "interact") {
+            // THE WORKER TUI COMPOSITION: the interact console leaves the
+            // hidden tab stack and takes its OWN VISIBLE frame — adjacent
+            // to the main agent's — the delegation surface lives in front
+            // of the operator (send over the IPC, watch the screen). The
+            // compose runs AFTER the assert (the assert classifies the
+            // console into the tab list; the worker compose re-frames it)
+            const { apply } = await import("./layout/bst")
+            const roles = rolesOf(tag, mainsList(state))
+            apply(tag, workerSpecFor(roles))
+          }
           await save(state)
           void reportToDaemon({ kind: "refresh" })
           const context =
@@ -748,6 +760,50 @@ export default Plugin.define({
             return ok(`prompt failed for ${window.sessionID}: ${(e as Error).message}`)
           }
           return ok(`submitted to ${window.sessionID} (${node}, unmodified)`)
+        },
+      })
+      editor.add({
+        name: "fleet_observe",
+        description: "Observe a node's interact session (the delegate worker-agent TUI): collects the session's NEW chat events over the server event stream for a bounded window and returns them as lines (`role: text`). The send channel is fleet_prompt; THIS is the observe channel: what said worker-agent produced since the previous observe.",
+        input: schema({ node: { type: "string" }, waitMs: { type: "number" } }, ["node"]),
+        options: { namespace: "engage", codemode: true },
+        execute: async ({ node, waitMs }) => {
+          const state = await getState()
+          const window = state.fleet.consoles[String(node)]
+          if (!window || window.kind !== "interact" || !window.sessionID) {
+            return ok(`no interact session recorded for ${node} — nothing to observe`)
+          }
+          const sinceFenwick = (window as unknown as Record<string, string | undefined>).lastObservedAt
+          const wait = Number(waitMs) > 0 ? Number(waitMs) : 4000
+          const sid = window.sessionID
+          const lines: string[] = []
+          const deadline = Date.now() + wait
+          try {
+            const events = c.event.subscribe({ signal: AbortSignal.timeout(wait) })
+            for await (const ev of events) {
+              const data = (ev as { data?: Record<string, unknown> }).data ?? {}
+              const type = (ev as { type?: string }).type ?? ""
+              if (data.sessionID && data.sessionID !== sid) continue
+              const part = data.part as { text?: string; time?: { end?: number }; type?: string } | undefined
+              if (type === "message.updated" && part?.text !== undefined) {
+                // a streaming delta — emitted verbatim, newline-stripped
+                const text = String(part.text)
+                for (const t of text.split("\n")) lines.push(`delta: ${t}`)
+              }
+              if (Date.now() >= deadline) break
+            }
+          } catch (e) {
+            const msg = (e as Error).message
+            if (!/AbortError|aborted|timed out|timeout/i.test(msg)) {
+              return ok(`observe failed for ${sid}: ${msg}`)
+            }
+          }
+          const trimmed = lines.length > 400 ? lines.slice(-400) : lines
+          if (!(window as unknown as Record<string, string | undefined>).lastObservedAt) {
+            ;(window as unknown as Record<string, string | undefined>).lastObservedAt = new Date().toISOString()
+          }
+          if (trimmed.length === 0) return ok(`${sid}: silent in this window (${wait}ms)`)
+          return ok(`${sid} (${wait}ms window):\n${trimmed.join("\n")}`)
         },
       })
       editor.add({
