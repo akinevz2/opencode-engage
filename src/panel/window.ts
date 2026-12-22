@@ -6,6 +6,7 @@ import { homedir } from "node:os"
 import { join } from "node:path"
 import { spawn as nodeSpawn } from "node:child_process"
 import { emitEvent } from "../infra/events"
+import { heal } from "../layout/bst"
 import { registerCleanupHandler, type CleanupResult, type ResourceDescriptor } from "../registry/resources"
 import { hc, clientAlive, terminateClient, findClientsByTitle, focusEmptyFrame, terminate } from "../registry/placement"
 
@@ -126,16 +127,12 @@ export async function ensureMonitor(projectArg?: string): Promise<MonitorResult>
   } catch {
     /* registration is best-effort */
   }
-  // deterministic placement: one load puts the panel in its own frame
-  // (right, 2/3) with every other visible client of the tag grouped left
-  // (1/3) — no bring/floating dance, no frame-focus races
+  // deterministic placement: the FLEET CONTRACT composed by the layout
+  // helper — the panel row on TOP (full width), beneath it the main agent
+  // (left 1/3) and every other live window (consoles, collected extras)
+  // tabbed right (2/3). No hand-built load strings, no frame-focus races.
   const tag = hc(["attr", `clients.${winid}.tag`]) ?? ""
-  const tagDump = tag ? (hc(["dump", tag]) ?? "") : ""
-  const others = (tagDump.match(/0x[0-9a-f]+/g) ?? []).filter((w) => w !== winid)
-  const layout = others.length
-    ? `(split horizontal:0.3333:0 (clients horizontal:0 ${[...new Set(others)].join(" ")}) (clients horizontal:0 ${winid}))`
-    : `(clients horizontal:0 ${winid})`
-  hc(["load", tag, layout])
+  if (tag) heal(tag)
   emitEvent("operator", "note", "system", `monitor spawned ${winid}: placed by load (others left, observer right)`)
   // EVERY spawn registers itself in the durable registry — single source, so
   // the tool, the driver, and begin all leave a live handle behind

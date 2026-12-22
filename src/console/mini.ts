@@ -18,6 +18,7 @@ import { readMonitorRegistration } from "../panel/window"
 import { makeDescriptor, runCleanup, registerCleanupHandler, type CleanupResult, type ResourceDescriptor } from "../registry/resources"
 import { addResource, listResources, patchResource } from "../registry/store"
 import type { AgentWindow, FleetState } from "../fleet"
+import { apply as applyLayout, fleetSpecFor, type TagRoles } from "../layout/bst"
 
 const STATE_DIR = () =>
   process.env.OPENCODE_ENGAGE_STATE_DIR ?? `${homedir()}/.local/state/opencode-engage`
@@ -364,25 +365,23 @@ export function assertFleetLayout(
   if (!panel || !clientAlive(panel)) return false
   // our own load must not read as a disturbance
   suppressLayoutEvents()
-  const tabs = [panel, ...consoleWinids.filter((w) => clientAlive(w)), ...extraWinids.filter((w) => clientAlive(w))]
-  const right = `(clients max:0 ${tabs.join(" ")})`
-  const aliveMains = mains.filter((w) => clientAlive(w))
-  const left = aliveMains.length > 0
-    ? `(clients max:0 ${aliveMains.join(" ")})`
-    : null
-  const layout = left
-    ? `(split horizontal:0.3333:0 ${left} ${right})`
-    : right
-  if (hc(["load", tag, layout]) === null) return false
-  // the panel frame's visible tab: the panel (index 0 — everything else
-  // stays in the background)
-  const panelPath = left ? "root.1" : "root"
-  hc(["attr", `tags.focus.tiling.${panelPath}.selection`, "0"])
+  // THE CONTRACT (src/layout/bst.ts): the panel row on TOP (full width),
+  // beneath it the main agent (left 1/3) tabbed against every console and
+  // collected window (right 2/3). Composed + applied by the helper — no
+  // hand-built load strings at call sites.
+  const spec = fleetSpecFor({
+    tag,
+    mains,
+    panel,
+    interact: [],
+    consoles: [...consoleWinids, ...extraWinids],
+    extra: [],
+  })
+  const ok = applyLayout(tag, spec)
   // completion contract: global focus lands on the MOST RECENT main window
-  // (the first in the mains list)
-  if (aliveMains[0]) hc(["jumpto", aliveMains[0]])
+  if (ok && mains[0] && clientAlive(mains[0])) hc(["jumpto", mains[0]])
   markLayoutClean()
-  return true
+  return ok
 }
 
 /** All clients on the tag that are NOT part of the fleet contract (the
