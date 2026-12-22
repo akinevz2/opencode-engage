@@ -19,6 +19,9 @@ export type AgentClientKind =
   | "main" // the controlling opencode TUI (the operator's client window)
   | "mini" // an auxiliary `opencode mini` instance bound to one inference node
   | "monitor" // the fleet-manager control panel
+  | "interact" // a FULL opencode session bound to one inference node — the
+  // engage agent manages it and submits additional context (the sessionID
+  // is captured against the fleet console record)
 
 /** Where a client sits on the hlwm screen, relative to the controlling
  * opencode TUI. */

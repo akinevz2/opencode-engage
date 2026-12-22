@@ -246,13 +246,22 @@ registerCleanupHandler("fleet-consoles", (descriptor: ResourceDescriptor): Clean
 /** Spawns one console bound to `model` (provider/model when assigned),
  * captures the client, tiles it into a frame adjacent to the opencode
  * client, and records it. */
+/** The console mode: --mini is the MONITOR ONLY console (the read-only
+ *  `opencode mini` TUI bound to the node); interact is a FULL opencode
+ *  session the engage agent manages and submits additional context to
+ *  (its sessionID is captured right after spawn). */
+export type ConsoleMode = "mini" | "interact"
+
 export function spawnConsole(
   node: string,
   address: string,
   port: number,
   model: string | null,
   mainWinid: string | null,
+  opts: { mode?: ConsoleMode; workdir?: string } = {},
 ): AgentWindow | null {
+  const mode = opts.mode ?? "mini"
+  const interact = mode === "interact"
   if (!process.env.DISPLAY) return null
   // focus discipline: the spawn must NOT steal the editor's focus — a
   // once-rule keeps the new window unfocused; the layout re-assert (by the
@@ -261,14 +270,18 @@ export function spawnConsole(
   // the wrapper records the MINI PROCESS's exit status over the named
   // socket: the terminal client itself may remain after the mini dies —
   // the socket report is the event (no files, no polling)
-  const inner = model
-    ? `opencode mini -m ${JSON.stringify(model)}; ${consoleExitReport(node)}`
-    : `opencode mini; ${consoleExitReport(node)}`
+  const prefix = opts.workdir ? `cd ${JSON.stringify(opts.workdir)} 2>/dev/null; ` : ""
+  const inner = interact
+    ? `${prefix}opencode; ${consoleExitReport(node)}`
+    : model
+        ? `opencode mini -m ${JSON.stringify(model)}; ${consoleExitReport(node)}`
+        : `opencode mini; ${consoleExitReport(node)}`
+  const constTitle = interact ? "engage-interact" : "engage-console"
   const args = [
     "spawn",
     "alacritty",
     "--title",
-    `engage-console ${node}`,
+    `${constTitle} ${node}`,
     "-e",
     "sh",
     "-c",
@@ -283,14 +296,14 @@ export function spawnConsole(
   }
   // capture by TITLE (the spawn sets it): with focus=off the new window is
   // not the focused one, so clients.focus is useless here
-  const candidates = findClientsByTitle(`engage-console ${node}`)
+  const candidates = findClientsByTitle(`${constTitle} ${node}`)
   const winid = candidates[candidates.length - 1] ?? null
   if (!winid) return null
   const window: AgentWindow = {
     winid,
     pid: Number(child.pid) || clientPid(winid),
-    title: clientTitle(winid) ?? `engage-console ${node}`,
-    kind: "mini",
+    title: clientTitle(winid) ?? `${constTitle} ${node}`,
+    kind: mode,
     model: model ?? undefined,
     node,
     spawnedAt: new Date().toISOString(),
@@ -301,12 +314,27 @@ export function spawnConsole(
 
 /** The binding model for a node: the operator's assignment wins, then the
  * machine's preferred model. */
-function bindingModelFor(node: string, state: EngageState): string | null {
+export function bindingModelFor(node: string, state: EngageState): string | null {
   const assigned = state.fleet.assignments[node]
   if (assigned?.model) return assigned.model
   const stored = readStoredConfig()
   const machine = stored?.machines.find((m) => `${m.address}:${m.port}` === node)
   return machine?.preferredModel || null
+}
+
+/** The opencode session ids of the CURRENT project, newest first — the
+ *  interact-spawn capture reads it: a sid that appears right after the
+ *  spawn IS the new session. Captures the cli's project scope — an
+ *  interact console started in a DIFFERENT workdir resolves no sid (the
+ *  capture stays best-effort; the record notes it). */
+export async function topSessionIDs(): Promise<string[]> {
+  try {
+    const proc = Bun.spawnSync(["opencode", "api", "session.list"])
+    const body = JSON.parse(proc.stdout.toString()) as { data?: { id?: string }[] }
+    return (body.data ?? []).map((s) => s.id ?? "").filter(Boolean)
+  } catch {
+    return []
+  }
 }
 
 /**
@@ -397,7 +425,7 @@ export async function healLayout(state: EngageState, storage: JsonStorage): Prom
 }
 
 /** The panel's winid: the registration record written at panel spawn. */
-function panelWinid(): string | null {
+export function panelWinid(): string | null {
   const record = readMonitorRegistration()
   return record?.winid && clientAlive(record.winid) ? record.winid : null
 }

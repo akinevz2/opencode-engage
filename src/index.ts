@@ -21,7 +21,17 @@ import {
   type Endpoint,
   type MachineConfig,
 } from "./node/machines"
-import { ensureFleetConsoles, closeConsole, pruneConsoles } from "./console/mini"
+import {
+    ensureFleetConsoles,
+    closeConsole,
+    pruneConsoles,
+    spawnConsole,
+    topSessionIDs,
+    bindingModelFor,
+    assertFleetLayout,
+    mainsList,
+    panelWinid,
+} from "./console/mini"
 import { warmup } from "./node/api"
 import { chat, extractJson } from "./node/api"
 import { isRole, markNodeAvailability, type ForumTally, type Role } from "./fleet"
@@ -631,6 +641,113 @@ export default Plugin.define({
             "workspace closed:\n" +
               report.map((r) => `${r.ok ? "OK " : "FAIL"} ${r.id} — ${r.detail}`).join("\n"),
           )
+        },
+      })
+      editor.add({
+        name: "fleet_console",
+        description: "Spawn ONE node's console in the requested shape. mode mini (default) = the MONITOR: a read-only `opencode mini` bound to the node. mode interact = a FULL opencode session (`engage-interact <node>`, started in the workdir) whose sessionID the plugin captures right after spawn — that session is what fleet_prompt feeds additional context into. Either way the window joins the fleet frame as a background tab; the node's console slot is replaced.",
+        input: schema(
+          { node: { type: "string" }, mode: { type: "string" }, workdir: { type: "string" } },
+          ["node"],
+        ),
+        options: { namespace: "engage", codemode: true },
+        execute: async ({ node, mode, workdir }) => {
+          if (!config) return ok(`not configured: ${configError}`)
+          const shape = mode === "interact" ? "interact" : "mini"
+          const state = await getState()
+          const stored = readStoredConfig(config.engageDbPath)
+          const machine = stored?.machines.find(
+            (m) => `${m.address}:${m.port}` === String(node),
+          )
+          if (!machine) {
+            return ok(
+              `unknown node '${node}' — configured: ${(stored?.machines ?? []).map((m) => `${m.address}:${m.port}`).join(", ")}`,
+            )
+          }
+          const mainWinid =
+            focusedOpencodeClient() ?? state.fleet.main?.winid ?? state.sessionAgentWinid ?? null
+          // the interact session capture: the sid that appears after the
+          // spawn IS the new session (the cli's project scope — a foreign
+          // workdir resolves no sid; the record notes that)
+          const before = shape === "interact" ? new Set(await topSessionIDs()) : null
+          const window = spawnConsole(
+            String(node),
+            machine.address,
+            machine.port,
+            bindingModelFor(String(node), state),
+            mainWinid,
+            { mode: shape, workdir: workdir ? String(workdir) : state.project?.workdir },
+          )
+          if (!window) {
+            return ok(`spawn failed for ${node} (no DISPLAY or no window detected)`)
+          }
+          if (before) {
+            for (let i = 0; i < 24; i++) {
+              await new Promise((r) => setTimeout(r, 500))
+              const fresh = (await topSessionIDs()).find((id) => !before.has(id))
+              if (fresh) {
+                window.sessionID = fresh
+                break
+              }
+            }
+          }
+          state.fleet.consoles[String(node)] = window
+          // the durable registration mirrors ensureFleetConsoles: the
+          // console DEPENDS ON the control panel (cascading dismiss)
+          const { findLiveByComponent, addResource } = await import("./registry/store")
+          const { makeDescriptor } = await import("./registry/resources")
+          const owner =
+            (await findLiveByComponent(storage, "fleet-monitor")) ??
+            (await findLiveByComponent(storage, "project-tag"))
+          await addResource(
+            storage,
+            makeDescriptor({
+              kind: "window",
+              component: "fleet-consoles",
+              winid: window.winid,
+              pid: window.pid,
+              dependsOn: owner ? [owner.id] : undefined,
+              description:
+                shape === "interact"
+                  ? `opencode interact session for ${node}${window.sessionID ? ` (sid ${window.sessionID})` : " (sid unresolved)"}`
+                  : `opencode mini console for ${node}`,
+            }),
+          )
+          const tag = state.project?.tag ?? "engage"
+          assertFleetLayout(tag, mainsList(state), panelWinid(), Object.values(state.fleet.consoles).map((w) => w.winid))
+          await save(state)
+          void reportToDaemon({ kind: "refresh" })
+          const context =
+            shape === "interact"
+              ? window.sessionID
+                ? `\ncontext: submit with fleet_prompt (${window.sessionID})`
+                : "\ncontext: sessionID unresolved (foreign workdir or slow start) — fleet_prompt unavailable; type in the window"
+              : ""
+          return ok(`${shape} console for ${node}: ${window.winid} (tab in the fleet frame)${context}`)
+        },
+      })
+      editor.add({
+        name: "fleet_prompt",
+        description: "Submit ADDITIONAL CONTEXT to a node's interact session (a full opencode session spawned with fleet_console mode=interact): the recorded sessionID receives the text UNMODIFIED. Use it to feed documents, findings or directives into the managed session; the operator keeps typing in that window.",
+        input: schema({ node: { type: "string" }, text: { type: "string" } }, ["node", "text"]),
+        options: { namespace: "engage", codemode: true },
+        execute: async ({ node, text }) => {
+          const state = await getState()
+          const window = state.fleet.consoles[String(node)]
+          if (!window || window.kind !== "interact" || !window.sessionID) {
+            return ok(
+              `no interact session recorded for ${node} — spawn one with fleet_console (mode=interact) first`,
+            )
+          }
+          try {
+            await c.session.prompt({
+              sessionID: window.sessionID,
+              text: String(text),
+            })
+          } catch (e) {
+            return ok(`prompt failed for ${window.sessionID}: ${(e as Error).message}`)
+          }
+          return ok(`submitted to ${window.sessionID} (${node}, unmodified)`)
         },
       })
       editor.add({
