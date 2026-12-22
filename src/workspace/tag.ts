@@ -22,6 +22,7 @@ import { emptyFleetState } from "../fleet"
 import type { EngageConfig } from "../config"
 import {
   checkSessionFocus,
+  acquireSessionWindow,
   findOpencodeClient,
   otherOpencodeClients,
 } from "../editor/client"
@@ -151,23 +152,31 @@ export async function beginProject(
     }
   }
   // THE ORDERING CONTRACT: move the editor first, then focus the tag.
-  if (opencode) {
-    hc(["jumpto", opencode]) // focus is authoritative for `move`
-    if (hc(["move", tag]) === null) {
-      // this hlwm build lacks `move <tag>`: fall back to bring-after-use
-      hc(["use", tag])
-      hc(["bring", opencode])
+  // The WM sequence runs under the SCREEN lock (hlwm monitors_locked —
+  // the rofi-script convention): the operator's bindings cannot race
+  // the moves, and the release is failure-safe (finally)
+  hc(["lock"])
+  try {
+    if (opencode) {
+      hc(["jumpto", opencode]) // focus is authoritative for `move`
+      if (hc(["move", tag]) === null) {
+        // this hlwm build lacks `move <tag>`: fall back to bring-after-use
+        hc(["use", tag])
+        hc(["bring", opencode])
+      } else {
+        hc(["use", tag]) // the view follows the editor
+      }
     } else {
-      hc(["use", tag]) // the view follows the editor
+      hc(["use", tag]) // no editor found: just open the tag
     }
-  } else {
-    hc(["use", tag]) // no editor found: just open the tag
+    // RESTORE the tag to a clean layout: load collapses every split in the
+    // tiling tree back to a single leaf frame (unmentioned clients fall back
+    // into it), so the correct layout is always recreated from scratch
+    resetTagLayout(tag)
+    if (opencode) hc(["jumpto", opencode])
+  } finally {
+    hc(["unlock"])
   }
-  // RESTORE the tag to a clean layout: load collapses every split in the
-  // tiling tree back to a single leaf frame (unmentioned clients fall back
-  // into it), so the correct layout is always recreated from scratch
-  resetTagLayout(tag)
-  if (opencode) hc(["jumpto", opencode])
   const monitor = await ensureMonitor(name)
   const layoutClients = [opencode, monitor.winid].filter(Boolean) as string[]
   if (layoutClients.length >= 1) {
@@ -181,13 +190,17 @@ export async function beginProject(
     const layout = right && left
       ? `(split horizontal:0.3333:0 ${left} ${right})`
       : `(clients horizontal:0 ${layoutClients.join(" ")})`
-    hc(["load", tag, layout])
-    if (right && left) hc(["attr", "tags.focus.tiling.root.1.selection", "0"])
-  }
-  // the opencode agent window takes 1/3 of the width; the panel frame the
-  // rest — no split dance: the layout above already fixed the geometry
-  if (opencode) {
-    hc(["jumpto", opencode])
+    // the layout load is its own locked region (same guards)
+    hc(["lock"])
+    try {
+      hc(["load", tag, layout])
+      if (right && left) hc(["attr", "tags.focus.tiling.root.1.selection", "0"])
+      // the opencode agent window takes 1/3 of the width; the panel frame the
+      // rest — no split dance: the layout above already fixed the geometry
+      if (opencode) hc(["jumpto", opencode])
+    } finally {
+      hc(["unlock"])
+    }
   }
 
   // stash other opencode-session windows that the setup pulled onto the tag
@@ -284,20 +297,27 @@ export async function joinWorkspace(
   // adopted) — the join never flies into an aliased tree
   const cleansed = await cleanseTag(tag, state, storage)
   log(state, `join pre-flight cleanse: ${cleansed}`)
-  // THIS session's window: the operator typed here, so it holds focus; an
-  // OC-titled fallback covers degraded cases
-  let myWinid = focusedWinid()
-  if (!myWinid || !/^OC /.test(hc(["attr", `clients.${myWinid}.title`]) ?? "")) {
-    myWinid = findOpencodeClient(null)
+  // THIS session's window: the ACQUISITION verdict (focused, title-
+  // verified by herbctl against the OPENCODE session identity) — a
+  // refusal is terminal: nothing moves, no tab adopted
+  const acquisition = await acquireSessionWindow(sessionID)
+  if (!acquisition.verified) {
+    return `workspace join refused — orchestrator acquisition: ${acquisition.reason} (no windows were moved)`
   }
-  if (!myWinid) return "could not identify this session's opencode window"
+  const myWinid = acquisition.client!.wid
   // move FIRST, then focus the tag (the ordering contract, join edition)
-  hc(["jumpto", myWinid])
-  if (hc(["move", tag]) === null) {
-    hc(["use", tag])
-    hc(["bring", myWinid])
-  } else {
-    hc(["use", tag])
+  // — under the SCREEN lock, failure-safe, like the fresh begin
+  hc(["lock"])
+  try {
+    hc(["jumpto", myWinid])
+    if (hc(["move", tag]) === null) {
+      hc(["use", tag])
+      hc(["bring", myWinid])
+    } else {
+      hc(["use", tag])
+    }
+  } finally {
+    hc(["unlock"])
   }
   // the join binds this session to the delegate machinery: the shared
   // state (rotation, queue, availability) IS the binding

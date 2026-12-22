@@ -4,6 +4,20 @@ import { readFileSync } from "node:fs"
 import { emitEvent } from "../infra/events"
 import { notifyProposal } from "../infra/notify"
 import { hc, focusedWinid } from "../registry/placement"
+import { acquireOrchestrator, type OrchestratorAcquisition } from "./orchestrator"
+
+/** the orchestrator ACQUISITION (the preamble identity): the focused
+ *  client at submit, verified against THIS session's OPENCODE title —
+ *  the module lives in ./orchestrator (an identity acquisition is not
+ *  a utility surface; it binds the plugin's tool boundary). This
+ *  delegate keeps the async call shape the begin/join paths use. */
+export type { OrchestratorAcquisition } from "./orchestrator"
+
+export async function acquireSessionWindow(
+  sessionID?: string,
+): Promise<OrchestratorAcquisition> {
+  return acquireOrchestrator(sessionID)
+}
 
 export interface SessionIdentity {
   winid: string

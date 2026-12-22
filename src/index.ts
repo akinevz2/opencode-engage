@@ -7,7 +7,7 @@ import { applyOperations } from "./engine/patcher"
 import { resolveSafe } from "./engine/patcher"
 import { ensureMonitor } from "./panel/window"
 import { beginProject, adoptPrompt, closeWorkspace, joinWorkspace } from "./workspace/tag"
-import { focusedOpencodeClient } from "./editor/client"
+import { focusedOpencodeClient, sessionIdentity, acquireSessionWindow } from "./editor/client"
 import { withWorkspaceLock } from "./workspace/lock"
 import { tagExists } from "./registry/placement"
 import { reportToDaemon } from "./ipc/socket"
@@ -881,18 +881,25 @@ export default Plugin.define({
           return ok(await withWorkspaceLock(
             storage,
             async () => {
-              // THE IDENTITY: the focused OC-titled client is this
-              // session's window (the agent runs from it); the
-              // session-correlated main is the degraded-case backup. The
-              // PERSISTED sessionAgentWinid is cross-session state (a
-              // superseded record names another session's window) — never
-              // a fallback (the wrong-window regression)
-              const focused = focusedOpencodeClient()
-              const mainsWinid = Object.entries(state.fleet.mains ?? {})
-                .find(([, m]) => m.sessionID === String(context.sessionID))?.[0]
+              // THE PREAMBLE (non-overrulable): the orchestrator
+              // acquisition — the focused client at submit, verified
+              // against THIS session's OPENCODE title by herbctl. A
+              // refusal is TERMINAL: no window moves, the agent
+              // surfaces the reason (the operator re-submits from the
+              // focused client). NO capture-file fallback, NO
+              // execution-time focus guess, NO fleet-mains fallback,
+              // NO persisted sessionAgentWinid — identity is the
+              // verdict or nothing
+              const acquisition = await acquireSessionWindow(String(context.sessionID))
+              if (!acquisition.verified) {
+                return (
+                  `workspace not engaged — orchestrator acquisition refused: ${acquisition.reason} `
+                    + "(no windows were moved; engage again from the focused opencode client)"
+                )
+              }
               const result = await beginProject(
                 name ? String(name) : undefined,
-                focused ?? mainsWinid ?? null,
+                acquisition.client!.wid,
                 storage,
               )
               if (name) {
