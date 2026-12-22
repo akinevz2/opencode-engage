@@ -24,7 +24,7 @@
   },
   "dependencies": {
     "@opencode/plugin": "latest",
-    "herbctl": "github:akinevz2/herbctl#main"
+    "herbctl": "github:akinevz2/herbctl#v1.26.2"
   },
   "devDependencies": {
     "@types/bun": "latest"

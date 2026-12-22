@@ -6,7 +6,7 @@
       "name": "opencode-unsloth-tandem",
       "dependencies": {
         "@opencode/plugin": "latest",
-        "herbctl": "github:akinevz2/herbctl#main",
+        "herbctl": "github:akinevz2/herbctl#v1.26.2",
       },
       "devDependencies": {
         "@types/bun": "latest",
@@ -540,9 +540,9 @@
 
     "gtoken": ["gtoken@8.0.0", "", { "dependencies": { "gaxios": "^7.0.0", "jws": "^4.0.0" } }, "sha512-+CqsMbHPiSTdtSO14O51eMNlrp9N79gmeqmXeouJOhfucAedHw9noVe/n5uJk3tbKE6a+6ZCQg3RPhVhHByAIw=="],
 
-    "herbctl": ["herbctl@github:akinevz2/herbctl#e10b908", { "dependencies": { "@bunli/core": "latest", "herbstutil": "github:akinevz2/herbstutil#main" }, "hasInstallScript": true, "bin": { "herbctl": "src/index.ts" } }, "akinevz2-herbctl-e10b908", "sha512-8wcYMapFgsa1Dr35QTPYppDZo5UJMRJIiP/p9dE1GSsYCiwBq6RW+LItuxzCVphybNjT8o8apGC2vr/BnDuhhw=="],
+    "herbctl": ["herbctl@github:akinevz2/herbctl#ffc05c5", { "dependencies": { "@bunli/core": "latest", "herbstutil": "github:akinevz2/herbstutil#v1.2.0" }, "hasInstallScript": true, "bin": { "herbctl": "src/index.ts" } }, "akinevz2-herbctl-ffc05c5", "sha512-Dq6lgLpVOuG4Yl/65ZIEdJtDvoj5Lb42ybNXvK0wP7Up9hV50jps3Q3Ktonvn/LaOYct9G2cWc/6Q8+oyrfAhA=="],
 
-    "herbstutil": ["herbstutil@github:akinevz2/herbstutil#e21bec8", { "dependencies": { "@bunli/core": "latest" }, "hasInstallScript": true, "bin": { "herbstutil": "src/index.ts" } }, "akinevz2-herbstutil-e21bec8", "sha512-BeZGOFUcRF98M/DbDdUbSi20uwHp4qRKj461UafV9OZ65qLg5RBmKR7GLLQvRVD60IZ4r7JZp6CDaJ0EBbfHBw=="],
+    "herbstutil": ["herbstutil@github:akinevz2/herbstutil#039cedc", { "dependencies": { "@bunli/core": "latest" }, "hasInstallScript": true, "bin": { "herbstutil": "src/index.ts" } }, "akinevz2-herbstutil-039cedc", "sha512-yrfFwybb1BrvcLo6efv7TkzoM+nKakTagODifi4SSwlzzgOlDe9tgtroh9ejFIbYN+nycT0B6qWmp918TzkilQ=="],
 
     "hosted-git-info": ["hosted-git-info@9.0.3", "", { "dependencies": { "lru-cache": "^11.1.0" } }, "sha512-Hc+ghLoSt6QaYZUv0WBiIvmMDZuZZ7oaDvdH8MbfOO4lOsxdXLEvuC6ePoGs9H1X9oCLyq6+NVN0MKqD+ydxyg=="],
 
