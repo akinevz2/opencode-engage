@@ -102,30 +102,37 @@ export function fleetSpecFor(roles: TagRoles, panelFraction = 0.18): LayoutSpec 
  *                       (the interact delegate TUIs + the read-only
  *                       mini consoles stacked as tabs)
  *
- * No workers → the legacy composition (no silent behavior change). */
-export function workerSpecFor(roles: TagRoles, sidebarFraction = 0.3264, panelFraction = 0.2792): LayoutSpec {
-  if (roles.interact.length === 0 && roles.consoles.length === 0 && roles.extra.length === 0) {
-    return fleetSpecFor(roles)
-  }
-  const workers = [...roles.interact, ...roles.consoles, ...roles.extra].map((w) => w.trim())
-  const mains = roles.mains.map((w) => w.trim())
-  const sidebar: LayoutSpec = { kind: "clients", max: true, clients: mains }
-  const panelFrame: LayoutSpec = { kind: "clients", max: true, clients: roles.panel ? [roles.panel] : [] }
-  const workerTabs: LayoutSpec = { kind: "clients", max: true, clients: workers }
-  const mainArea: LayoutSpec = {
-    kind: "split",
-    split: "vertical",
-    fraction: panelFraction,
-    focus: 1,
-    children: [panelFrame, workerTabs],
-  }
-  return {
-    kind: "split",
-    split: "horizontal",
-    fraction: sidebarFraction,
-    focus: 0,
-    children: [sidebar, mainArea],
-  }
+ * This is THE engage-workspace shape: freshly opened windows are
+ * placed into the work-area frame (WORKAREA_INDEX) by the workspace
+ * rule — they can never open as background tabs behind the orchestrator
+ * or the control panel. The tree is composed with a NONEMPTY frame for
+ * every role so the frame paths stay STABLE across recompositions: the
+ * work-area index is 1.1 whether or not a worker has joined yet. The
+ * only fallback is the degenerate case (no orchestrator, no panel, no
+ * workers) where the shape cannot be formed at all. */
+export const WORKAREA_INDEX = "1.1"
+
+export function workerSpecFor(roles: TagRoles, sidebarFraction = 0.3264, panelFraction = 0.2792): LayoutSpec | null {
+    const workers = [...roles.interact, ...roles.consoles, ...roles.extra].map((w) => w.trim())
+    const mains = roles.mains.map((w) => w.trim())
+    if (mains.length === 0 && workers.length === 0 && !roles.panel) return null
+    const sidebar: LayoutSpec = { kind: "clients", max: true, clients: mains }
+    const panelFrame: LayoutSpec = { kind: "clients", max: true, clients: roles.panel ? [roles.panel] : [] }
+    const workerTabs: LayoutSpec = { kind: "clients", max: true, clients: workers }
+    const mainArea: LayoutSpec = {
+        kind: "split",
+        split: "vertical",
+        fraction: panelFraction,
+        focus: 1,
+        children: [panelFrame, workerTabs],
+    }
+    return {
+        kind: "split",
+        split: "horizontal",
+        fraction: sidebarFraction,
+        focus: 0,
+        children: [sidebar, mainArea],
+    }
 }
 
 /** HEAL: classify the tag's live windows, recompose the contract, apply

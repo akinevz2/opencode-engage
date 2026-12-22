@@ -9,6 +9,7 @@
 import { emitEvent } from "../infra/events"
 import { ensureMonitor } from "../panel/window"
 import { log, type EngageState, type JsonStorage } from "../infra/state"
+import { WORKAREA_INDEX } from "../layout/bst"
 import { makeDescriptor, runCleanup, registerCleanupHandler, type CleanupReport, type ResourceDescriptor, type CleanupResult } from "../registry/resources"
 import { addResource, listResources, saveResources } from "../registry/store"
 import { clearLegacyRegistrationFiles, readMonitorRegistration } from "../panel/window"
@@ -48,6 +49,10 @@ registerCleanupHandler("project-tag", (descriptor: ResourceDescriptor): CleanupR
   if (!destination) return { ok: false, detail: `no destination tag to merge "${tag}" into` }
   const prevView = hc(["attr", "tags.focus.name"])
   if (prevView === tag) hc(["use", destination])
+  // the WORK-AREA rule leaves with the workspace (a named rule — the
+  // removal is unconditional: even a stale label from a crashed owner
+  // must not keep eating new windows)
+  hc(["unrule", "engage-workarea"])
   // the consolidation contract: the main opencode editor leaves the project
   // tag BEFORE the tag collapses — the working state is clean, the editor
   // never rides through the merge
@@ -173,6 +178,12 @@ export async function beginProject(
     // tiling tree back to a single leaf frame (unmentioned clients fall back
     // into it), so the correct layout is always recreated from scratch
     resetTagLayout(tag)
+    // THE WORK-AREA RULE: any client newly opened on this tag lands in the
+    // work-area frame (1.1 — the workers' tabbed frame under the panel) —
+    // a fresh window can never open as a background tab behind the
+    // orchestrator's sidebar or the control panel. The named rule is
+    // removed by the project-tag cleanup on workspace close.
+    hc(["rule", "name=engage-workarea", `tag=${tag}`, `index=${WORKAREA_INDEX}`, "focus=off"])
     if (opencode) hc(["jumpto", opencode])
   } finally {
     hc(["unlock"])

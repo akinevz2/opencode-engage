@@ -18,7 +18,7 @@
 
 import { describe, expect, test } from "bun:test";
 
-import { compose, fleetSpecFor, rolesOf, workerSpecFor } from "../src/layout/bst";
+import { compose, rolesOf, workerSpecFor, WORKAREA_INDEX } from "../src/layout/bst";
 import { findFramePath, parseDump } from "../src/registry/placement";
 
 /** A fixture client in the herbctl domain shape (the fields the fleet's
@@ -73,7 +73,7 @@ describe("workerSpecFor (the operator-encoded workspace contract)", () => {
         expect(frameOf(tree, PANEL.winid)).toBe("1.0");
     });
 
-    test("every subagent worker lives in the BOTTOM tabbed frame (1.1)", () => {
+    test("every subagent worker lives in the BOTTOM tabbed frame (WORKAREA_INDEX)", () => {
         const tree = compose(workerSpecFor(ROLES_WORKER));
         expect(frameOf(tree, WORKER.winid)).toBe("1.1");
         expect(frameOf(tree, PANEL.winid)).not.toBe(frameOf(tree, WORKER.winid));
@@ -102,8 +102,30 @@ describe("workerSpecFor (the operator-encoded workspace contract)", () => {
         }
     });
 
-    test("no subagent surfaces at all → the legacy composition, byte for byte", () => {
-        const roles = { ...ROLES_PLAIN, mains: ["0xaaa"], panel: "0xppp", consoles: [], interact: [], extra: [] };
-        expect(compose(workerSpecFor(roles))).toBe(compose(fleetSpecFor(roles)));
+    test("the work-area index is STABLE at WORKAREA_INDEX regardless of occupancy", () => {
+        const empty = workerSpecFor({ ...ROLES_WORKER, consoles: [], interact: [], extra: [] });
+        const withWorker = workerSpecFor(ROLES_WORKER);
+        const withWorkerAndMonitor = workerSpecFor({
+            ...ROLES_WORKER,
+            consoles: ["0xccc"],
+        });
+        // the empty frame for the workers keeps the path; an absent PANEL
+        // keeps its own frame too
+        for (const spec of [empty, withWorker, withWorkerAndMonitor]) {
+            expect(spec.kind).toBe("split");
+            if (spec.kind === "split") {
+                const [, right] = spec.children;
+                expect(right.kind).toBe("split");
+                if (right.kind === "split") {
+                    expect(compose(right.children[1])).toMatch(/clients/);
+                }
+            }
+        }
+        expect(frameOf(compose(withWorker), WORKER.winid)).toBe("1.1");
+        expect(frameOf(compose(withWorkerAndMonitor), WORKER.winid)).toBe("1.1");
+    });
+
+    test("the degenerate case (no clients at all) yields null — the shape cannot be formed", () => {
+        expect(workerSpecFor({ tag: "x", mains: [], panel: undefined, consoles: [], interact: [], extra: [] })).toBeNull();
     });
 });
