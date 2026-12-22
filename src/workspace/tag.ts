@@ -41,10 +41,10 @@ registerCleanupHandler("project-tag", (descriptor: ResourceDescriptor): CleanupR
   // CANNOT be merged while viewed, so switch to the destination first
   let destination = hc(["attr", "tags.by-name.default.name"])
   if (!destination) {
-    for (const name of otherTagNames(tag)) {
-      destination = name
-      break
-    }
+    // the default tag is gone (removed or renamed) — the consolidation
+    // goes to the FIRST other tag; no loop: otherTagNames is already
+    // ranked (tag indices ascending), the first one is the destination
+    destination = otherTagNames(tag)[0]
   }
   if (!destination) return { ok: false, detail: `no destination tag to merge "${tag}" into` }
   const prevView = hc(["attr", "tags.focus.name"])
