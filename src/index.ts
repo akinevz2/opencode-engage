@@ -724,10 +724,13 @@ export default Plugin.define({
       })
       editor.add({
         name: "begin_project",
-        description: "Open the engage workspace. DUAL MODE: on an EXISTING project workspace, the session JOINS — its window becomes a tab over the original main agent window (shared panel, no rename); on an EMPTY workspace it LOCKS, brings the TUI to a new intelligently-named tag, and unlocks. When no nodes are configured, returns the configure questions instead — ask the user (hostname, port, token per node + each node's valid model set), then config_set.",
-        input: schema({ name: { type: "string" }, workdir: { type: "string" } }),
+        description:
+          "Open the engage workspace. DUAL MODE: on an EXISTING project workspace, the session JOINS — its window becomes a tab over the original main agent window (shared panel, no rename); on an EMPTY workspace it LOCKS, brings the TUI to a new intelligently-named tag, and unlocks. PASS fresh=true to SKIP the join and allocate a NEW project workspace even with one open — the same chat session runs multiple projects in parallel: each begin_project moves this session's window to the new tag (the previous project keeps its tag, its record in the workspace registry, and its cleanups; close_workspace closes the CURRENT project — earlier tags close through the workspace registry's per-tag handlers). When no nodes are configured, returns the configure questions instead — ask the user (hostname, port, token per node + each node's valid model set), then config_set.",
+        input: schema(
+          { name: { type: "string" }, workdir: { type: "string" }, fresh: { type: "boolean" } },
+        ),
         options: { namespace: "engage", codemode: true },
-        execute: async ({ name, workdir }, context) => {
+        execute: async ({ name, workdir, fresh }, context) => {
           const state = await getState()
           // ── configuration gate ────────────────────────────────────────
           if (!config) {
@@ -747,8 +750,10 @@ export default Plugin.define({
               "no nodes configured yet. Ask the user IN THIS WINDOW for hostname/port/token per node and each node's valid model set (primary first, fallbacks after), then call engage config_set — the panel and consoles spawn on confirmation.",
             )
           }
-          // ── join mode: an existing project workspace ──────────────────
-          if (state.project?.tag && tagExists(state.project.tag)) {
+          // ── join mode: an existing project workspace — unless the caller
+          // wants a PARALLEL one (fresh=true skips the join; the previous
+          // project's tag stays live and registry-owned) ─────────────────
+          if (!fresh && state.project?.tag && tagExists(state.project.tag)) {
             return ok(await withWorkspaceLock(
               storage,
               async () => joinWorkspace(state, storage, config, String(context.sessionID), name ? String(name) : undefined),
@@ -759,11 +764,20 @@ export default Plugin.define({
           return ok(await withWorkspaceLock(
             storage,
             async () => {
-              // the session-correlated main winid: this session's own agent
-              // window, not a machine-wide "last typed into" value
+              // THE IDENTITY: the focused OC-titled client is this
+              // session's window (the agent runs from it); the
+              // session-correlated main is the degraded-case backup. The
+              // PERSISTED sessionAgentWinid is cross-session state (a
+              // superseded record names another session's window) — never
+              // a fallback (the wrong-window regression)
+              const focused = focusedOpencodeClient()
               const mainsWinid = Object.entries(state.fleet.mains ?? {})
                 .find(([, m]) => m.sessionID === String(context.sessionID))?.[0]
-              const result = await beginProject(name ? String(name) : undefined, mainsWinid ?? state.sessionAgentWinid ?? null, storage)
+              const result = await beginProject(
+                name ? String(name) : undefined,
+                focused ?? mainsWinid ?? null,
+                storage,
+              )
               if (name) {
                 state.project = { name: String(name), tag: result.tag, startedAt: new Date().toISOString(), winid: result.opencode ?? undefined }
                 state.brief = state.brief ?? { goal: String(name), systems: [], constraints: [] }
