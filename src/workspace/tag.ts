@@ -183,7 +183,7 @@ export async function beginProject(
     // a fresh window can never open as a background tab behind the
     // orchestrator's sidebar or the control panel. The named rule is
     // removed by the project-tag cleanup on workspace close.
-    hc(["rule", "name=engage-workarea", `tag=${tag}`, `index=${WORKAREA_INDEX}`, "focus=off"])
+    hc(["rule", "label=engage-workarea", `tag=${tag}`, `index=${WORKAREA_INDEX}`, "focus=off"])
     if (opencode) hc(["jumpto", opencode])
   } finally {
     hc(["unlock"])

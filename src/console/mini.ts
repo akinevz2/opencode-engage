@@ -259,7 +259,7 @@ export function spawnConsole(
   port: number,
   model: string | null,
   mainWinid: string | null,
-  opts: { mode?: ConsoleMode; workdir?: string } = {},
+  opts: { mode?: ConsoleMode; workdir?: string; initialPrompt?: string } = {},
 ): AgentWindow | null {
   const mode = opts.mode ?? "mini"
   const interact = mode === "interact"
@@ -272,8 +272,13 @@ export function spawnConsole(
   // socket: the terminal client itself may remain after the mini dies —
   // the socket report is the event (no files, no polling)
   const prefix = opts.workdir ? `cd ${JSON.stringify(opts.workdir)} 2>/dev/null; ` : ""
+  // the interact spawn BOOTSTRAPS its session with the workload: a bare
+  // `opencode` TUI has NO SESSION until a first message exists, so the
+  // IPC (fleet_prompt) has nothing to address until the operator types —
+  // `--prompt` opens the session at spawn (the capture window then
+  // finds it), the workload riding IN on the first message
   const inner = interact
-    ? `${prefix}opencode; ${consoleExitReport(node)}`
+    ? `${prefix}opencode${opts.initialPrompt ? ` -p ${JSON.stringify(opts.initialPrompt)}` : ""}; ${consoleExitReport(node)}`
     : model
         ? `opencode mini -m ${JSON.stringify(model)}; ${consoleExitReport(node)}`
         : `opencode mini; ${consoleExitReport(node)}`

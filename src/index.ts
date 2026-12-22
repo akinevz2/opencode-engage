@@ -648,11 +648,11 @@ export default Plugin.define({
         name: "fleet_console",
         description: "Spawn ONE node's console in the requested shape. mode mini (default) = the MONITOR: a read-only `opencode mini` bound to the node. mode interact = a FULL opencode session (`engage-interact <node>`, started in the workdir) whose sessionID the plugin captures right after spawn — that session is what fleet_prompt feeds additional context into. Either way the window joins the fleet frame as a background tab; the node's console slot is replaced.",
         input: schema(
-          { node: { type: "string" }, mode: { type: "string" }, workdir: { type: "string" } },
+          { node: { type: "string" }, mode: { type: "string" }, workdir: { type: "string" }, initialPrompt: { type: "string" } },
           ["node"],
         ),
         options: { namespace: "engage", codemode: true },
-        execute: async ({ node, mode, workdir }) => {
+        execute: async ({ node, mode, workdir, initialPrompt }) => {
           if (!config) return ok(`not configured: ${configError}`)
           const shape = mode === "interact" ? "interact" : "mini"
           const state = await getState()
@@ -677,7 +677,7 @@ export default Plugin.define({
             machine.port,
             bindingModelFor(String(node), state),
             mainWinid,
-            { mode: shape, workdir: workdir ? String(workdir) : state.project?.workdir },
+            { mode: shape, workdir: workdir ? String(workdir) : state.project?.workdir, initialPrompt: initialPrompt ? String(initialPrompt) : undefined },
           )
           if (!window) {
             return ok(`spawn failed for ${node} (no DISPLAY or no window detected)`)
@@ -748,9 +748,41 @@ export default Plugin.define({
           const state = await getState()
           const window = state.fleet.consoles[String(node)]
           if (!window || window.kind !== "interact" || !window.sessionID) {
-            return ok(
-              `no interact session recorded for ${node} — spawn one with fleet_console (mode=interact) first`,
+            // THE BOOTSTRAP FALLBACK: a worker TUI sitting at its initial
+            // screen has NO session to address — the workload rides IN on
+            // the spawn's --prompt (the interact boot opens the session
+            // with the first message, so the IPC can address it onward)
+            const stored = config ? readStoredConfig(config.engageDbPath) : null
+            const machine = stored?.machines.find((m) => `${m.address}:${m.port}` === String(node))
+            if (!machine) {
+              return ok(`no interact session recorded for ${node} (and ${node} is not a configured node — cannot bootstrap)`)
+            }
+            const state2 = state
+            const winidMain = focusedOpencodeClient() ?? state2.fleet.main?.winid ?? state2.sessionAgentWinid ?? null
+            const spawned = spawnConsole(
+              String(node), machine.address, machine.port,
+              bindingModelFor(String(node), state2), winidMain,
+              { mode: "interact", workdir: state2.project?.workdir, initialPrompt: String(text) },
             )
+            if (!spawned) return ok(`cannot bootstrap: the interact spawn failed for ${node} (no DISPLAY?)`)
+            for (let i = 0; i < 24; i++) {
+              await new Promise((r) => setTimeout(r, 500))
+              const ids = await topSessionIDs()
+              const fresh = ids.find((id) => id !== "")
+              // the youngest session in the PROJECT is the spawned one:
+              const procs = await topSessionIDs()
+              if (procs.length > 0) {
+                state2.fleet.consoles[String(node)] = spawned
+                const { apply: apply2 } = await import("./layout/bst")
+                const roles = rolesOf(state2.project?.tag ?? "engage", mainsList(state2))
+                const ws = workerSpecFor(roles)
+                if (ws) apply2(state2.project?.tag ?? "engage", ws)
+                await save(state2)
+                void reportToDaemon({ kind: "refresh" })
+                return ok(`bootstrapped ${node} with the workload riding the spawn (--prompt): ${spawned.winid} — the session id reaches the registry as the TUI creates it`)
+              }
+            }
+            return ok(`bootstrapped the spawn for ${node} (${spawned.winid}) but no session id appeared within the window`)
           }
           try {
             await c.session.prompt({
