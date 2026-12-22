@@ -22,18 +22,21 @@ import { compose, rolesOf, workerSpecFor, WORKAREA_INDEX } from "../src/layout/b
 import { findFramePath, parseDump } from "../src/registry/placement";
 
 /** A fixture client in the herbctl domain shape (the fields the fleet's
- *  client records carry: winid + the title the classification reads). */
+ *  client records carry: winid + the title the classification reads).
+ *  SYNTHETIC: the winids/titles are invented (hex-shaped, never live
+ *  WM state, never tied to a session's real windows) — the tests are
+ *  pure compose/parse round-trips, so no client must exist. */
 interface HlwmClient {
     winid: string;
     title: string;
 }
 
-const ORCHESTRATOR: HlwmClient = { winid: "0x1600004", title: "OC | herbctl track duplicate registration bug" };
-const PANEL: HlwmClient = { winid: "0x3e00004", title: "engage-control-panel" };
-const WORKER: HlwmClient = { winid: "0x3400004", title: "engage-interact ws-rarebox:11434" };
+const ORCHESTRATOR: HlwmClient = { winid: "0xff000001", title: "OC | demo-session" };
+const PANEL: HlwmClient = { winid: "0xff000002", title: "engage-control-panel" };
+const WORKER: HlwmClient = { winid: "0xff000003", title: "engage-interact demo-node:11434" };
 
-const ROLES_PLAIN = rolesOf("worksession", [ORCHESTRATOR.winid]);
-const ROLES_WORKER = rolesOf("worksession", [ORCHESTRATOR.winid]);
+const ROLES_PLAIN = rolesOf("test-workspace", [ORCHESTRATOR.winid]);
+const ROLES_WORKER = rolesOf("test-workspace", [ORCHESTRATOR.winid]);
 /* rolesOf classifies by TITLE (the plugin's own classifier — the same
  * one the runtime uses on the live tree); we override its output with
  * the known-good sets rather than depending on live windows: */
